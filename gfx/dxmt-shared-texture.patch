@@ -1,0 +1,24 @@
+diff --git a/src/d3d11/d3d11_texture_device.cpp b/src/d3d11/d3d11_texture_device.cpp
+index 85ae23e..fdd59e6 100644
+--- a/src/d3d11/d3d11_texture_device.cpp
++++ b/src/d3d11/d3d11_texture_device.cpp
+@@ -439,7 +439,18 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
+       if (FAILED(hr))
+         return hr;
+       texture = std::move(shm_texture);
+-      initialize(std::move(shm_allocation));
++      if (!pInitialData) {
++        /* A new shm object is already zero-filled.  Do not queue a clear:
++         * it would only be submitted with this device's next command buffer,
++         * after another device or process may have opened the texture and
++         * drawn into it, and would erase that drawing. */
++        texture->rename(std::move(shm_allocation));
++      } else {
++        /* The handle can be opened as soon as we return, and nothing orders
++         * the opener after this device's uploads: finish them first. */
++        initialize(std::move(shm_allocation));
++        initializer.wait(initializer.flushToWait());
++      }
+       *ppTexture = reinterpret_cast<typename tag::COM_IMPL *>(
+           ref(new DeviceTexture<tag>(&finalDesc, std::move(texture), pod, pDevice))
+       );

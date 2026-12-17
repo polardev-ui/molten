@@ -1,0 +1,3073 @@
+--- a/include/ui/console.h
++++ b/include/ui/console.h
+@@ -332,6 +332,7 @@
+ bool dpy_ui_info_supported(const QemuConsole *con);
+ const QemuUIInfo *dpy_get_ui_info(const QemuConsole *con);
+ int dpy_set_ui_info(QemuConsole *con, QemuUIInfo *info, bool delay);
++int dpy_resend_ui_info(QemuConsole *con, QemuUIInfo *info, bool delay);
+ 
+ void dpy_gfx_update(QemuConsole *con, int x, int y, int w, int h);
+ void dpy_gfx_update_full(QemuConsole *con);
+--- a/meson.build
++++ b/meson.build
+@@ -1229,7 +1229,7 @@
+ endif
+ 
+ cocoa = dependency('appleframeworks',
+-                   modules: ['Cocoa', 'CoreVideo', 'OpenGL', 'QuartzCore'],
++                   modules: ['Cocoa', 'CoreVideo', 'IOSurface', 'OpenGL', 'QuartzCore', 'ImageIO', 'Metal'],
+                    required: get_option('cocoa'))
+ 
+ vmnet = dependency('appleframeworks', modules: 'vmnet', required: get_option('vmnet'))
+--- a/target/arm/hvf/hvf.c
++++ b/target/arm/hvf/hvf.c
+@@ -2160,8 +2160,87 @@
+     r = hv_vcpu_set_reg(cpu->accel->fd, HV_REG_PC, pc + 4);
+     assert_hvf_ok(r);
+     return true;
++}
++
++static bool hvf_perf_log_enabled(void)
++{
++    static int enabled = -1;
++    if (enabled < 0) {
++        const char *env = getenv("QEMU_COCOA_PERF_LOG");
++        enabled = (env && env[0] && env[0] != '0') ? 1 : 0;
++    }
++    return enabled != 0;
++}
++
++static int hvf_u64_cmp(const void *a, const void *b)
++{
++    uint64_t ua = *(const uint64_t *)a;
++    uint64_t ub = *(const uint64_t *)b;
++    return (ua > ub) - (ua < ub);
+ }
+ 
++static void hvf_perf_record(int cpu_index, uint64_t run_ns, uint64_t bql_ns)
++{
++    enum { HVF_PERF_MAX_SAMPLES = 8192 };
++    static __thread uint64_t run_samples[HVF_PERF_MAX_SAMPLES];
++    static __thread uint64_t bql_samples[HVF_PERF_MAX_SAMPLES];
++    static __thread size_t n_samples;
++    static __thread uint64_t run_sum;
++    static __thread uint64_t run_max;
++    static __thread uint64_t bql_sum;
++    static __thread uint64_t bql_max;
++    static __thread uint64_t total_count;
++    static __thread uint64_t last_report_ns;
++    uint64_t now;
++
++    if (n_samples < HVF_PERF_MAX_SAMPLES) {
++        run_samples[n_samples] = run_ns;
++        bql_samples[n_samples] = bql_ns;
++        n_samples++;
++    }
++    run_sum += run_ns;
++    if (run_ns > run_max) {
++        run_max = run_ns;
++    }
++    bql_sum += bql_ns;
++    if (bql_ns > bql_max) {
++        bql_max = bql_ns;
++    }
++    total_count++;
++
++    now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    if (last_report_ns == 0) {
++        last_report_ns = now;
++        return;
++    }
++    if (now - last_report_ns >= 1000000000ULL && n_samples > 0) {
++        qsort(run_samples, n_samples, sizeof(uint64_t), hvf_u64_cmp);
++        qsort(bql_samples, n_samples, sizeof(uint64_t), hvf_u64_cmp);
++        fprintf(stderr,
++                "[perf] cpu=%d hv_vcpu_run count=%" PRIu64
++                " mean_us=%.2f p50_us=%.2f p95_us=%.2f p99_us=%.2f max_us=%.2f"
++                " | bql_wait mean_us=%.2f p95_us=%.2f p99_us=%.2f max_us=%.2f\n",
++                cpu_index,
++                total_count,
++                (double)run_sum / (double)total_count / 1000.0,
++                (double)run_samples[n_samples / 2] / 1000.0,
++                (double)run_samples[(n_samples * 95) / 100] / 1000.0,
++                (double)run_samples[(n_samples * 99) / 100] / 1000.0,
++                (double)run_max / 1000.0,
++                (double)bql_sum / (double)total_count / 1000.0,
++                (double)bql_samples[(n_samples * 95) / 100] / 1000.0,
++                (double)bql_samples[(n_samples * 99) / 100] / 1000.0,
++                (double)bql_max / 1000.0);
++        n_samples = 0;
++        run_sum = 0;
++        run_max = 0;
++        bql_sum = 0;
++        bql_max = 0;
++        total_count = 0;
++        last_report_ns = now;
++    }
++}
++
+ int hvf_vcpu_exec(CPUState *cpu)
+ {
+     ARMCPU *arm_cpu = ARM_CPU(cpu);
+@@ -2170,6 +2249,9 @@
+     hv_vcpu_exit_t *hvf_exit = cpu->accel->exit;
+     hv_return_t r;
+     bool advance_pc = false;
++    bool perf_log = hvf_perf_log_enabled();
++    uint64_t run_t0 = 0;
++    uint64_t run_t1 = 0;
+ 
+     if (!(cpu->singlestep_enabled & SSTEP_NOIRQ) &&
+         hvf_inject_interrupts(cpu)) {
+@@ -2186,7 +2268,13 @@
+     uint32_t ec;
+     bql_unlock();
+ run_again:
++    if (perf_log) {
++        run_t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    }
+     assert_hvf_ok(hv_vcpu_run(cpu->accel->fd));
++    if (perf_log) {
++        run_t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    }
+ 
+     /* handle VMEXIT */
+     exit_reason = hvf_exit->reason;
+@@ -2202,14 +2290,25 @@
+          */
+         if (!qatomic_read(&cpu->interrupt_request) &&
+             !qatomic_read(&cpu->exit_request) && !cpu->halted) {
++            if (perf_log) {
++                hvf_perf_record(cpu->cpu_index, run_t1 - run_t0, 0);
++            }
+             goto run_again;
+         }
+         bql_lock();
++        if (perf_log) {
++            uint64_t bql_t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++            hvf_perf_record(cpu->cpu_index, run_t1 - run_t0, bql_t1 - run_t1);
++        }
+         return 0;
+     }
+ 
+     ret = 0;
+     bql_lock();
++    if (perf_log) {
++        uint64_t bql_t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++        hvf_perf_record(cpu->cpu_index, run_t1 - run_t0, bql_t1 - run_t1);
++    }
+     switch (exit_reason) {
+     case HV_EXIT_REASON_EXCEPTION:
+         /* This is the main one, handle below. */
+--- a/tests/unit/meson.build
++++ b/tests/unit/meson.build
+@@ -167,6 +167,10 @@
+   test_deps += {'test-qga': qga}
+ endif
+ 
++if cocoa.found()
++  tests += {'test-cocoa-iosurface': [cocoa, pixman]}
++endif
++
+ test_env = environment()
+ test_env.set('G_TEST_SRCDIR', meson.current_source_dir())
+ test_env.set('G_TEST_BUILDDIR', meson.current_build_dir())
+--- /dev/null
++++ b/tests/unit/test-cocoa-iosurface.c
+@@ -0,0 +1,240 @@
++/*
++ * Unit tests for Cocoa IOSurface pixel-format alpha guard and row copy.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "ui/cocoa-iosurface.h"
++
++static IOSurfaceRef make_test_iosurface(int width, int height)
++{
++    int bpe = 4;
++    int32_t fmt = 'BGRA';
++    CFNumberRef cf_w = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &width);
++    CFNumberRef cf_h = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &height);
++    CFNumberRef cf_bpe = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &bpe);
++    CFNumberRef cf_fmt = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &fmt);
++    const void *keys[] = {
++        kIOSurfaceWidth,
++        kIOSurfaceHeight,
++        kIOSurfaceBytesPerElement,
++        kIOSurfacePixelFormat,
++    };
++    const void *values[] = { cf_w, cf_h, cf_bpe, cf_fmt };
++    CFDictionaryRef props = CFDictionaryCreate(
++        kCFAllocatorDefault, keys, values, ARRAY_SIZE(keys),
++        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++    IOSurfaceRef io = IOSurfaceCreate(props);
++
++    CFRelease(props);
++    CFRelease(cf_w);
++    CFRelease(cf_h);
++    CFRelease(cf_bpe);
++    CFRelease(cf_fmt);
++    g_assert_nonnull(io);
++    return io;
++}
++
++static void fill_iosurface_sentinel(IOSurfaceRef io, uint32_t sentinel)
++{
++    size_t h = IOSurfaceGetHeight(io);
++    size_t w = IOSurfaceGetWidth(io);
++    size_t bpr;
++    uint8_t *base;
++
++    g_assert_cmpint(IOSurfaceLock(io, 0, NULL), ==, kIOSurfaceSuccess);
++    base = IOSurfaceGetBaseAddress(io);
++    bpr = IOSurfaceGetBytesPerRow(io);
++    for (size_t y = 0; y < h; y++) {
++        uint32_t *row = (uint32_t *)(base + y * bpr);
++        for (size_t x = 0; x < w; x++) {
++            row[x] = sentinel;
++        }
++    }
++    IOSurfaceUnlock(io, 0, NULL);
++}
++
++static void test_x8r8g8b8_forces_opaque_alpha(void)
++{
++    /* Use non-64-byte-aligned width (50 * 4 = 200) to exercise stride mismatch. */
++    const int w = 50;
++    const int h = 24;
++    const int src_stride = w * 4;
++    const uint32_t sentinel = 0xDEADBEEFu;
++    const uint32_t test_pixels[4] = {
++        0x00112233u, /* X = 0x00 -> must become 0xFF112233 */
++        0x42445566u, /* X = 0x42 -> must become 0xFF445566 */
++        0x80778899u, /* X = 0x80 -> must become 0xFF778899 */
++        0xFFAABBCCu, /* X = 0xFF -> stays 0xFFAABBCC */
++    };
++    g_autofree uint8_t *src = g_malloc0((size_t)h * (size_t)src_stride);
++    IOSurfaceRef io = make_test_iosurface(w, h);
++    uint8_t *dst_base;
++    size_t dst_stride;
++
++    fill_iosurface_sentinel(io, sentinel);
++
++    for (int y = 0; y < h; y++) {
++        uint32_t *row = (uint32_t *)(src + (size_t)y * (size_t)src_stride);
++        for (int x = 0; x < w; x++) {
++            row[x] = test_pixels[(x + y) & 3];
++        }
++    }
++
++    /* Copy partial dirty rect (7, 4, 30, 12) */
++    g_assert_true(cocoa_copy_pixels_to_iosurface(src, src_stride,
++                                                 PIXMAN_LE_x8r8g8b8,
++                                                 io, 7, 4, 30, 12));
++
++    g_assert_cmpint(IOSurfaceLock(io, kIOSurfaceLockReadOnly, NULL), ==,
++                    kIOSurfaceSuccess);
++    dst_base = IOSurfaceGetBaseAddress(io);
++    dst_stride = IOSurfaceGetBytesPerRow(io);
++    g_assert_cmpuint(dst_stride, >=, (size_t)src_stride);
++
++    for (int y = 0; y < h; y++) {
++        const uint32_t *row = (const uint32_t *)(dst_base + (size_t)y * dst_stride);
++        for (int x = 0; x < w; x++) {
++            bool in_rect = (x >= 7 && x < 37 && y >= 4 && y < 16);
++            uint32_t expected = in_rect
++                ? (test_pixels[(x + y) & 3] | cpu_to_le32(0xFF000000u))
++                : sentinel;
++            g_assert_cmphex(row[x], ==, expected);
++        }
++    }
++    IOSurfaceUnlock(io, kIOSurfaceLockReadOnly, NULL);
++    CFRelease(io);
++}
++
++static void test_a8r8g8b8_preserves_alpha(void)
++{
++    const int w = 50;
++    const int h = 24;
++    const int src_stride = 512; /* larger than IOSurface stride */
++    const uint32_t sentinel = 0xCAFEBABEu;
++    const uint32_t test_pixels[4] = {
++        0x00112233u, /* real A = 0x00 must be preserved */
++        0x42445566u, /* real A = 0x42 must be preserved */
++        0x80778899u, /* real A = 0x80 must be preserved */
++        0xFFAABBCCu, /* real A = 0xFF must be preserved */
++    };
++    g_autofree uint8_t *src = g_malloc0((size_t)h * (size_t)src_stride);
++    IOSurfaceRef io = make_test_iosurface(w, h);
++    uint8_t *dst_base;
++    size_t dst_stride;
++
++    fill_iosurface_sentinel(io, sentinel);
++
++    for (int y = 0; y < h; y++) {
++        uint32_t *row = (uint32_t *)(src + (size_t)y * (size_t)src_stride);
++        for (int x = 0; x < w; x++) {
++            row[x] = test_pixels[(x + y) & 3];
++        }
++    }
++
++    g_assert_true(cocoa_copy_pixels_to_iosurface(src, src_stride,
++                                                 PIXMAN_LE_a8r8g8b8,
++                                                 io, 5, 3, 25, 10));
++
++    g_assert_cmpint(IOSurfaceLock(io, kIOSurfaceLockReadOnly, NULL), ==,
++                    kIOSurfaceSuccess);
++    dst_base = IOSurfaceGetBaseAddress(io);
++    dst_stride = IOSurfaceGetBytesPerRow(io);
++
++    for (int y = 0; y < h; y++) {
++        const uint32_t *row = (const uint32_t *)(dst_base + (size_t)y * dst_stride);
++        for (int x = 0; x < w; x++) {
++            bool in_rect = (x >= 5 && x < 30 && y >= 3 && y < 13);
++            uint32_t expected = in_rect ? test_pixels[(x + y) & 3] : sentinel;
++            g_assert_cmphex(row[x], ==, expected);
++        }
++    }
++    IOSurfaceUnlock(io, kIOSurfaceLockReadOnly, NULL);
++    CFRelease(io);
++}
++
++static void test_unsupported_format_rejected(void)
++{
++    const int w = 16;
++    const int h = 16;
++    g_autofree uint8_t *src = g_malloc0((size_t)h * (size_t)w * 4);
++    IOSurfaceRef io = make_test_iosurface(w, h);
++
++    g_assert_false(cocoa_copy_pixels_to_iosurface(src, w * 4,
++                                                  PIXMAN_r5g6b5,
++                                                  io, 0, 0, w, h));
++    g_assert_false(cocoa_copy_pixels_to_iosurface(src, w * 4,
++                                                  PIXMAN_LE_x8b8g8r8,
++                                                  io, 0, 0, w, h));
++    CFRelease(io);
++}
++
++static void test_dirty_slot_bounded_coalescing(void)
++{
++    CocoaDirtySlot slot = { 0 };
++    int x = 0, y = 0, w = 0, h = 0;
++
++    /* First push starts the single worker; no coalescing yet. */
++    g_assert_true(cocoa_dirty_slot_push(&slot, 10, 20, 50, 60, false));
++    g_assert_true(slot.in_flight);
++    g_assert_true(slot.pending_valid);
++    g_assert_cmpuint(slot.coalesced_copies, ==, 0);
++
++    /* Second push before worker pops coalesces and does not re-dispatch. */
++    g_assert_false(cocoa_dirty_slot_push(&slot, 40, 10, 80, 90, false));
++    g_assert_cmpuint(slot.coalesced_copies, ==, 1);
++
++    /* Worker pops merged bounding rect [10, 80) x [10, 90); stays in_flight. */
++    g_assert_true(cocoa_dirty_slot_pop(&slot, 100, 100, &x, &y, &w, &h));
++    g_assert_true(slot.in_flight);
++    g_assert_false(slot.pending_valid);
++    g_assert_cmpint(x, ==, 10);
++    g_assert_cmpint(y, ==, 10);
++    g_assert_cmpint(w, ==, 70);
++    g_assert_cmpint(h, ==, 80);
++
++    /* While in-flight, burst of 4 updates occupies 1 pending slot, merges 3. */
++    g_assert_false(cocoa_dirty_slot_push(&slot, 5, 5, 15, 15, false));
++    g_assert_cmpuint(slot.coalesced_copies, ==, 1);
++    g_assert_false(cocoa_dirty_slot_push(&slot, 10, 10, 30, 25, false));
++    g_assert_false(cocoa_dirty_slot_push(&slot, 20, 0, 120, 40, false));
++    g_assert_false(cocoa_dirty_slot_push(&slot, 0, 30, 50, 110, false));
++    g_assert_cmpuint(slot.coalesced_copies, ==, 4);
++
++    /* Worker pops merged pending slot once, clipped to 100x100 surface. */
++    g_assert_true(cocoa_dirty_slot_pop(&slot, 100, 100, &x, &y, &w, &h));
++    g_assert_true(slot.in_flight);
++    g_assert_cmpint(x, ==, 0);
++    g_assert_cmpint(y, ==, 0);
++    g_assert_cmpint(w, ==, 100);
++    g_assert_cmpint(h, ==, 100);
++
++    /* Next pop sees empty slot and clears in_flight. */
++    g_assert_false(cocoa_dirty_slot_pop(&slot, 100, 100, &x, &y, &w, &h));
++    g_assert_false(slot.in_flight);
++
++    /* Replace push while idle dispatches again; replace over pending counts coalesce. */
++    g_assert_true(cocoa_dirty_slot_push(&slot, 2, 2, 8, 8, false));
++    g_assert_false(cocoa_dirty_slot_push(&slot, 0, 0, 64, 64, true));
++    g_assert_cmpuint(slot.coalesced_copies, ==, 5);
++    g_assert_true(cocoa_dirty_slot_pop(&slot, 64, 64, &x, &y, &w, &h));
++    g_assert_cmpint(x, ==, 0);
++    g_assert_cmpint(y, ==, 0);
++    g_assert_cmpint(w, ==, 64);
++    g_assert_cmpint(h, ==, 64);
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++    g_test_add_func("/cocoa/iosurface/x8r8g8b8_forces_opaque_alpha",
++                    test_x8r8g8b8_forces_opaque_alpha);
++    g_test_add_func("/cocoa/iosurface/a8r8g8b8_preserves_alpha",
++                    test_a8r8g8b8_preserves_alpha);
++    g_test_add_func("/cocoa/iosurface/unsupported_format_rejected",
++                    test_unsupported_format_rejected);
++    g_test_add_func("/cocoa/iosurface/dirty_slot_bounded_coalescing",
++                    test_dirty_slot_bounded_coalescing);
++    return g_test_run();
++}
+--- /dev/null
++++ b/tests/unit/test-moltenvm-frames.c
+@@ -0,0 +1,76 @@
++/*
++ * Triple-buffered frames must always equal the guest picture.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include "ui/cocoa-iosurface.h"
++
++enum { W = 200, H = 120, STRIDE = W * 4 + 64 };
++
++static IOSurfaceRef surf(void)
++{
++    int v[] = { W, H, 4, 'BGRA' };
++    const void *k[] = { kIOSurfaceWidth, kIOSurfaceHeight,
++                        kIOSurfaceBytesPerElement, kIOSurfacePixelFormat };
++    const void *n[4];
++    for (int i = 0; i < 4; i++) {
++        n[i] = CFNumberCreate(NULL, kCFNumberIntType, &v[i]);
++    }
++    return IOSurfaceCreate(CFDictionaryCreate(NULL, k, n, 4,
++                                              &kCFTypeDictionaryKeyCallBacks,
++                                              &kCFTypeDictionaryValueCallBacks));
++}
++
++int main(void)
++{
++    static uint8_t src[STRIDE * H];
++    CocoaFrames f = { .width = W, .height = H, .newest = -1 };
++    IOSurfaceRef shown = NULL;
++    CocoaRect ch;
++    int frames = 0, same = 0;
++
++    for (int i = 0; i < COCOA_FRAME_BUFFERS; i++) {
++        f.buf[i] = surf();
++    }
++    srand(1);
++    for (int iter = 0; iter < 20000; iter++) {
++        int x = rand() % W, y = rand() % H;
++        int w = 1 + rand() % (W - x), h = 1 + rand() % (H - y);
++        bool change = rand() % 4;
++        bool poll = rand() % 2;     /* ramfb style: whole screen is "dirty" */
++        IOSurfaceRef io;
++
++        if (change) {
++            for (int r = y; r < y + h; r++) {
++                for (int c = x; c < x + w; c++) {
++                    *(uint32_t *)(src + r * STRIDE + c * 4) = rand() & 0xFFFFFF;
++                }
++            }
++        }
++        io = cocoa_frames_render(&f, src, STRIDE, PIXMAN_LE_x8r8g8b8,
++                                 poll ? 0 : x, poll ? 0 : y,
++                                 poll ? W : w, poll ? H : h, &ch);
++        if (io) {
++            frames++;
++            assert(io != shown);    /* never draw into what is on screen */
++            if (shown) {
++                IOSurfaceDecrementUseCount(shown);
++            }
++            shown = io;
++            IOSurfaceIncrementUseCount(shown);
++        } else {
++            same++;
++            assert(!change || iter == 0);
++        }
++        for (int r = 0; r < H; r++) {
++            uint32_t *d = (uint32_t *)((uint8_t *)IOSurfaceGetBaseAddress(shown) +
++                                       r * IOSurfaceGetBytesPerRow(shown));
++            for (int c = 0; c < W; c++) {
++                assert(d[c] == (*(uint32_t *)(src + r * STRIDE + c * 4) | 0xFF000000u));
++            }
++        }
++    }
++    printf("ok: %d frames shown, %d identical frames skipped\n", frames, same);
++    return 0;
++}
+--- /dev/null
++++ b/ui/cocoa-iosurface.h
+@@ -0,0 +1,379 @@
++/*
++ * Cocoa IOSurface pixel copy helpers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef QEMU_UI_COCOA_IOSURFACE_H
++#define QEMU_UI_COCOA_IOSURFACE_H
++
++#include <IOSurface/IOSurface.h>
++#include "qemu/bswap.h"
++#include "ui/surface.h"
++
++static inline bool cocoa_surface_supports_iosurface(DisplaySurface *ds)
++{
++    pixman_format_code_t fmt;
++
++    if (!ds || surface_width(ds) <= 0 || surface_height(ds) <= 0 ||
++        surface_stride(ds) <= 0 || !surface_data(ds) ||
++        (size_t)surface_stride(ds) < (size_t)surface_width(ds) * 4) {
++        return false;
++    }
++
++    fmt = surface_format(ds);
++    return fmt == PIXMAN_LE_x8r8g8b8 || fmt == PIXMAN_LE_a8r8g8b8;
++}
++
++/*
++ * Copy a clipped dirty rectangle from a 32bpp BGRA/BGRX guest surface into a
++ * 'BGRA' IOSurface row-by-row, honoring both strides.
++ *
++ * Core Animation on macOS does not support 'BGRX' IOSurfaces and WindowServer
++ * still honors byte 3 as alpha on 'BGRA' surfaces even when layer.opaque is
++ * YES. Branch on pixel format: force alpha to 0xFF only for x8r8g8b8 (whose
++ * unused X byte may be 0x00), and copy a8r8g8b8 rows verbatim to preserve
++ * real alpha transparency.
++ */
++static inline bool cocoa_copy_pixels_to_iosurface(const uint8_t *src_base,
++                                                  int src_stride,
++                                                  pixman_format_code_t fmt,
++                                                  IOSurfaceRef io_surface,
++                                                  int x, int y, int w, int h)
++{
++    uint8_t *dst_base;
++    size_t dst_stride;
++    size_t row_bytes;
++    IOSurfaceLockOptions lock_options = kIOSurfaceLockAvoidSync;
++    kern_return_t kr;
++    bool copied = false;
++    bool force_opaque;
++
++    if (!src_base || src_stride <= 0 || !io_surface ||
++        x < 0 || y < 0 || w <= 0 || h <= 0) {
++        return false;
++    }
++
++    if (fmt == PIXMAN_LE_x8r8g8b8) {
++        force_opaque = true;
++    } else if (fmt == PIXMAN_LE_a8r8g8b8) {
++        force_opaque = false;
++    } else {
++        return false;
++    }
++
++    if ((size_t)x + (size_t)w > IOSurfaceGetWidth(io_surface) ||
++        (size_t)y + (size_t)h > IOSurfaceGetHeight(io_surface)) {
++        return false;
++    }
++
++    row_bytes = (size_t)w * 4;
++    if ((size_t)x * 4 + row_bytes > (size_t)src_stride) {
++        return false;
++    }
++
++    kr = IOSurfaceLock(io_surface, lock_options, NULL);
++    if (kr != kIOSurfaceSuccess) {
++        lock_options = 0;
++        kr = IOSurfaceLock(io_surface, lock_options, NULL);
++        if (kr != kIOSurfaceSuccess) {
++            return false;
++        }
++    }
++
++    dst_base = IOSurfaceGetBaseAddress(io_surface);
++    dst_stride = IOSurfaceGetBytesPerRow(io_surface);
++    if (dst_base && (size_t)x * 4 + row_bytes <= dst_stride) {
++        const uint8_t *src = src_base + (size_t)y * (size_t)src_stride +
++                             (size_t)x * 4;
++        uint8_t *dst = dst_base + (size_t)y * dst_stride + (size_t)x * 4;
++        if (force_opaque) {
++            const uint32_t alpha_mask = cpu_to_le32(0xFF000000u);
++            for (int row = 0; row < h; row++) {
++                if ((((uintptr_t)src | (uintptr_t)dst) & 3) == 0) {
++                    const uint32_t *s32 = (const uint32_t *)src;
++                    uint32_t *d32 = (uint32_t *)dst;
++                    for (int col = 0; col < w; col++) {
++                        d32[col] = s32[col] | alpha_mask;
++                    }
++                } else {
++                    memcpy(dst, src, row_bytes);
++                    for (int col = 0; col < w; col++) {
++                        dst[(size_t)col * 4 + 3] = 0xFF;
++                    }
++                }
++                src += src_stride;
++                dst += dst_stride;
++            }
++        } else {
++            for (int row = 0; row < h; row++) {
++                memcpy(dst, src, row_bytes);
++                src += src_stride;
++                dst += dst_stride;
++            }
++        }
++        copied = true;
++    }
++
++    IOSurfaceUnlock(io_surface, lock_options, NULL);
++    return copied;
++}
++
++/*
++ * Shrink [*y, *y + *h) to the rows whose visible pixels differ from what
++ * io_surface already holds. Returns false if nothing differs. The X byte of
++ * x8r8g8b8 is ignored, because the copy above replaces it.
++ */
++static inline bool cocoa_trim_unchanged_rows(const uint8_t *src_base,
++                                             int src_stride,
++                                             pixman_format_code_t fmt,
++                                             IOSurfaceRef io_surface,
++                                             int x, int *y, int w, int *h)
++{
++    const uint32_t mask = cpu_to_le32(fmt == PIXMAN_LE_x8r8g8b8 ?
++                                      0x00FFFFFFu : 0xFFFFFFFFu);
++    const IOSurfaceLockOptions opts = kIOSurfaceLockReadOnly |
++                                      kIOSurfaceLockAvoidSync;
++    const uint8_t *base;
++    size_t stride;
++    int first = *y, last = *y + *h - 1;
++
++    if (IOSurfaceLock(io_surface, opts, NULL) != kIOSurfaceSuccess) {
++        return true;
++    }
++    base = IOSurfaceGetBaseAddress(io_surface);
++    stride = IOSurfaceGetBytesPerRow(io_surface);
++
++#define COCOA_ROW_DIFFERS(row) ({                                             \
++        const uint8_t *a_ = src_base + (size_t)(row) * src_stride + x * 4;    \
++        const uint8_t *b_ = base + (size_t)(row) * stride + x * 4;            \
++        uint32_t diff_ = 0;                                                   \
++        for (int c_ = 0; c_ < w; c_++) {                                      \
++            diff_ |= ldl_he_p(a_ + c_ * 4) ^ ldl_he_p(b_ + c_ * 4);           \
++        }                                                                     \
++        (diff_ & mask) != 0; })
++    while (first <= last && !COCOA_ROW_DIFFERS(first)) {
++        first++;
++    }
++    while (last > first && !COCOA_ROW_DIFFERS(last)) {
++        last--;
++    }
++#undef COCOA_ROW_DIFFERS
++    IOSurfaceUnlock(io_surface, opts, NULL);
++
++    *y = first;
++    *h = last - first + 1;
++    return *h > 0;
++}
++
++/*
++ * A small set of IOSurfaces for one guest resolution. Every frame is built in
++ * a surface that is not on screen, so the window never shows a half-copied
++ * picture. Only the (serial) copy worker touches anything but refs.
++ */
++#define COCOA_FRAME_BUFFERS 3
++
++typedef struct CocoaRect {
++    int x0, y0, x1, y1;     /* empty if x1 <= x0 */
++} CocoaRect;
++
++typedef struct CocoaFrames {
++    unsigned refs;
++    int width, height;
++    int newest;             /* -1 until the first frame */
++    IOSurfaceRef buf[COCOA_FRAME_BUFFERS];
++    CocoaRect stale[COCOA_FRAME_BUFFERS]; /* where buf[i] differs from newest */
++} CocoaFrames;
++
++static inline void cocoa_rect_union(CocoaRect *r, int x0, int y0, int x1, int y1)
++{
++    if (r->x1 <= r->x0) {
++        *r = (CocoaRect) { x0, y0, x1, y1 };
++    } else {
++        *r = (CocoaRect) { MIN(r->x0, x0), MIN(r->y0, y0),
++                           MAX(r->x1, x1), MAX(r->y1, y1) };
++    }
++}
++
++/* The next surface to draw into: the oldest one WindowServer isn't reading. */
++static inline int cocoa_frames_pick(CocoaFrames *f)
++{
++    int oldest = (f->newest + 1) % COCOA_FRAME_BUFFERS;
++
++    for (int i = 0; i < COCOA_FRAME_BUFFERS - (f->newest >= 0); i++) {
++        int n = (oldest + i) % COCOA_FRAME_BUFFERS;
++        if (!IOSurfaceIsInUse(f->buf[n])) {
++            return n;
++        }
++    }
++    return oldest;
++}
++
++static inline bool cocoa_copy_between_iosurfaces(IOSurfaceRef from,
++                                                 IOSurfaceRef to, CocoaRect r)
++{
++    const IOSurfaceLockOptions rd = kIOSurfaceLockReadOnly |
++                                    kIOSurfaceLockAvoidSync;
++    size_t fs, ts;
++    const uint8_t *fb;
++    uint8_t *tb;
++
++    if (IOSurfaceLock(from, rd, NULL) != kIOSurfaceSuccess) {
++        return false;
++    }
++    if (IOSurfaceLock(to, 0, NULL) != kIOSurfaceSuccess) {
++        IOSurfaceUnlock(from, rd, NULL);
++        return false;
++    }
++    fb = IOSurfaceGetBaseAddress(from);
++    fs = IOSurfaceGetBytesPerRow(from);
++    tb = IOSurfaceGetBaseAddress(to);
++    ts = IOSurfaceGetBytesPerRow(to);
++    for (int y = r.y0; y < r.y1; y++) {
++        memcpy(tb + (size_t)y * ts + (size_t)r.x0 * 4,
++               fb + (size_t)y * fs + (size_t)r.x0 * 4,
++               (size_t)(r.x1 - r.x0) * 4);
++    }
++    IOSurfaceUnlock(to, 0, NULL);
++    IOSurfaceUnlock(from, rd, NULL);
++    return true;
++}
++
++/*
++ * Build the next frame from the guest's dirty rect. Returns the surface to
++ * show, or NULL if the picture did not change. *out gets the changed rect.
++ */
++static inline IOSurfaceRef cocoa_frames_render(CocoaFrames *f,
++                                               const uint8_t *src, int stride,
++                                               pixman_format_code_t fmt,
++                                               int x, int y, int w, int h,
++                                               CocoaRect *out)
++{
++    int n;
++
++    if (f->newest < 0) {
++        x = y = 0;
++        w = f->width;
++        h = f->height;
++    } else if (!cocoa_trim_unchanged_rows(src, stride, fmt, f->buf[f->newest],
++                                          x, &y, w, &h)) {
++        return NULL;
++    }
++
++    n = cocoa_frames_pick(f);
++    if (f->newest >= 0 && f->stale[n].x1 > f->stale[n].x0 &&
++        !cocoa_copy_between_iosurfaces(f->buf[f->newest], f->buf[n],
++                                       f->stale[n])) {
++        return NULL;
++    }
++    if (!cocoa_copy_pixels_to_iosurface(src, stride, fmt, f->buf[n],
++                                        x, y, w, h)) {
++        /* buf[n] now matches the previous frame, at best partly overdrawn */
++        cocoa_rect_union(&f->stale[n], x, y, x + w, y + h);
++        return NULL;
++    }
++
++    for (int i = 0; i < COCOA_FRAME_BUFFERS; i++) {
++        if (i != n) {
++            cocoa_rect_union(&f->stale[i], x, y, x + w, y + h);
++        }
++    }
++    f->stale[n] = (CocoaRect) { 0 };
++    f->newest = n;
++    *out = (CocoaRect) { x, y, x + w, y + h };
++    return f->buf[n];
++}
++
++/*
++ * Bounded single-in-flight / single-pending dirty-rect slot.
++ * Caller must hold the BQL while accessing fields or calling these helpers.
++ */
++typedef struct CocoaDirtySlot {
++    bool in_flight;
++    bool pending_valid;
++    int x0;
++    int y0;
++    int x1;
++    int y1;
++    uint64_t coalesced_copies;
++} CocoaDirtySlot;
++
++/*
++ * Append [x0, x1) x [y0, y1) to the single pending slot, merging into the
++ * bounding rect if a pending update is already queued (and counting the
++ * coalesced-away copy). Returns true iff the caller should enqueue the single
++ * background copy worker (no copy is currently in flight).
++ */
++static inline bool cocoa_dirty_slot_push(CocoaDirtySlot *slot,
++                                         int x0, int y0, int x1, int y1,
++                                         bool replace)
++{
++    if (x1 <= x0 || y1 <= y0) {
++        return false;
++    }
++
++    if (slot->pending_valid) {
++        slot->coalesced_copies++;
++        if (replace) {
++            slot->x0 = x0;
++            slot->y0 = y0;
++            slot->x1 = x1;
++            slot->y1 = y1;
++        } else {
++            slot->x0 = MIN(slot->x0, x0);
++            slot->y0 = MIN(slot->y0, y0);
++            slot->x1 = MAX(slot->x1, x1);
++            slot->y1 = MAX(slot->y1, y1);
++        }
++    } else {
++        slot->x0 = x0;
++        slot->y0 = y0;
++        slot->x1 = x1;
++        slot->y1 = y1;
++        slot->pending_valid = true;
++    }
++
++    if (!slot->in_flight) {
++        slot->in_flight = true;
++        return true;
++    }
++    return false;
++}
++
++/*
++ * Pop and clip the pending dirty rect against [0, surf_w) x [0, surf_h).
++ * Returns true if a non-empty rect should be copied (keeping in_flight set),
++ * or false if no work remains (clearing in_flight).
++ */
++static inline bool cocoa_dirty_slot_pop(CocoaDirtySlot *slot,
++                                        int surf_w, int surf_h,
++                                        int *out_x, int *out_y,
++                                        int *out_w, int *out_h)
++{
++    int64_t x0, y0, x1, y1;
++
++    if (!slot->pending_valid || surf_w <= 0 || surf_h <= 0) {
++        slot->pending_valid = false;
++        slot->in_flight = false;
++        return false;
++    }
++
++    x0 = MAX((int64_t)slot->x0, 0);
++    y0 = MAX((int64_t)slot->y0, 0);
++    x1 = MIN((int64_t)slot->x1, (int64_t)surf_w);
++    y1 = MIN((int64_t)slot->y1, (int64_t)surf_h);
++    slot->pending_valid = false;
++
++    if (x1 <= x0 || y1 <= y0) {
++        slot->in_flight = false;
++        return false;
++    }
++
++    *out_x = (int)x0;
++    *out_y = (int)y0;
++    *out_w = (int)(x1 - x0);
++    *out_h = (int)(y1 - y0);
++    return true;
++}
++
++#endif /* QEMU_UI_COCOA_IOSURFACE_H */
+--- /dev/null
++++ b/ui/cocoa-moltenvm.h
+@@ -0,0 +1,25 @@
++/*
++ * MoltenVM additions to the Cocoa display: preview thumbnails and the
++ * clipboard shared with the guest.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#ifndef UI_COCOA_MOLTENVM_H
++#define UI_COCOA_MOLTENVM_H
++
++#import <Cocoa/Cocoa.h>
++
++/*
++ * True if a thumbnail was asked for (QEMU_COCOA_PREVIEW=<png path>), the last
++ * one is old enough and none is being made.  A true result claims the job: the
++ * caller must hand pixels to moltenvm_preview_write() or call _cancel().
++ */
++bool moltenvm_preview_due(void);
++void moltenvm_preview_cancel(void);
++/* Takes ownership of @pixels (malloc, 32-bit xRGB little endian); any thread. */
++void moltenvm_preview_write(void *pixels, int width, int height, size_t stride);
++
++/* Shares the clipboard over the Unix socket in QEMU_COCOA_CLIPBOARD, if set. */
++void moltenvm_clipboard_start(NSWindow *window);
++
++#endif
+--- /dev/null
++++ b/ui/cocoa-moltenvm.m
+@@ -0,0 +1,391 @@
++/*
++ * MoltenVM additions to the Cocoa display: preview thumbnails and the
++ * clipboard shared with the guest.
++ *
++ * Nothing here takes the BQL or touches QEMU state, so none of it can stall
++ * the guest.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include "qemu/atomic.h"
++#include <os/lock.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++#import <ImageIO/ImageIO.h>
++#import "ui/cocoa-moltenvm.h"
++
++/* ---- Preview ------------------------------------------------------------ */
++
++#define PREVIEW_WIDTH 720
++#define PREVIEW_INTERVAL_NS (3 * NSEC_PER_SEC)
++
++static os_unfair_lock preview_lock = OS_UNFAIR_LOCK_INIT;
++static bool preview_busy;
++static uint64_t preview_last;
++
++static const char *preview_path(void)
++{
++    static const char *path;
++    static dispatch_once_t once;
++
++    dispatch_once(&once, ^{
++        const char *env = getenv("QEMU_COCOA_PREVIEW");
++        path = env && env[0] == '/' ? strdup(env) : NULL;
++    });
++    return path;
++}
++
++bool moltenvm_preview_due(void)
++{
++    bool due = false;
++    uint64_t now;
++
++    if (!preview_path()) {
++        return false;
++    }
++    now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    os_unfair_lock_lock(&preview_lock);
++    if (!preview_busy && (!preview_last || now - preview_last > PREVIEW_INTERVAL_NS)) {
++        preview_busy = due = true;
++        preview_last = now;
++    }
++    os_unfair_lock_unlock(&preview_lock);
++    return due;
++}
++
++void moltenvm_preview_cancel(void)
++{
++    os_unfair_lock_lock(&preview_lock);
++    preview_busy = false;
++    os_unfair_lock_unlock(&preview_lock);
++}
++
++static void preview_free(void *info, const void *data, size_t size)
++{
++    free((void *)data);
++}
++
++void moltenvm_preview_write(void *pixels, int width, int height, size_t stride)
++{
++    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
++        @autoreleasepool {
++            const uint32_t layout = kCGBitmapByteOrder32Little |
++                                    kCGImageAlphaNoneSkipFirst;
++            int w = MIN(PREVIEW_WIDTH, width);
++            int h = MAX(1, (int)((int64_t)height * w / width));
++            CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
++            CGDataProviderRef provider = CGDataProviderCreateWithData(
++                NULL, pixels, stride * height, preview_free);
++            CGImageRef full = CGImageCreate(width, height, 8, 32, stride, space,
++                                            layout, provider, NULL, true,
++                                            kCGRenderingIntentDefault);
++            CGContextRef ctx = CGBitmapContextCreate(NULL, w, h, 8, 0, space, layout);
++            CGImageRef small = NULL;
++
++            CGDataProviderRelease(provider);
++            if (full && ctx) {
++                CGContextSetInterpolationQuality(ctx, kCGInterpolationMedium);
++                CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), full);
++                small = CGBitmapContextCreateImage(ctx);
++            }
++            if (small) {
++                NSMutableData *png = [NSMutableData data];
++                CGImageDestinationRef dst = CGImageDestinationCreateWithData(
++                    (CFMutableDataRef)png, CFSTR("public.png"), 1, NULL);
++                if (dst) {
++                    CGImageDestinationAddImage(dst, small, NULL);
++                    if (CGImageDestinationFinalize(dst)) {
++                        [png writeToFile:@(preview_path()) atomically:YES];
++                    }
++                    CFRelease(dst);
++                }
++            }
++            CGImageRelease(small);
++            CGContextRelease(ctx);
++            CGImageRelease(full);
++            CGColorSpaceRelease(space);
++        }
++        moltenvm_preview_cancel();
++    });
++}
++
++/* ---- Clipboard ---------------------------------------------------------- */
++
++/*
++ * Frames in both directions: magic, type, payload length (little-endian
++ * uint32), payload.  The guest repeats HELLO every few seconds, so a guest
++ * that went away is noticed without any disconnect event.
++ */
++#define CLIP_MAGIC 0x434d564du /* "MVMC" */
++enum { CLIP_HELLO = 0, CLIP_TEXT = 1, CLIP_PNG = 2 };
++#define CLIP_MAX (64u << 20)
++#define CLIP_HELLO_TIMEOUT_NS (15 * NSEC_PER_SEC)
++
++typedef struct ClipHeader {
++    uint32_t magic, type, length;
++} ClipHeader;
++
++/* Tests share a private pasteboard instead of the user's. */
++static NSPasteboard *clip_pasteboard(void)
++{
++    const char *name = getenv("QEMU_COCOA_CLIPBOARD_TEST");
++
++    return name ? [NSPasteboard pasteboardWithName:@(name)] :
++                  [NSPasteboard generalPasteboard];
++}
++
++@interface MoltenVMClipboard : NSObject
++- (id)initWithPath:(NSString *)path window:(NSWindow *)window;
++@end
++
++@implementation MoltenVMClipboard {
++    NSString *_path;
++    NSWindow *_window;
++    dispatch_queue_t _writer;
++    int _fd;                    /* _writer queue */
++    uint64_t _lastHello;        /* atomic */
++    NSInteger _changeCount;     /* main thread */
++}
++
++- (id)initWithPath:(NSString *)path window:(NSWindow *)window
++{
++    self = [super init];
++    if (self) {
++        _path = [path copy];
++        _window = [window retain];
++        _writer = dispatch_queue_create("org.moltenvm.clipboard", DISPATCH_QUEUE_SERIAL);
++        _fd = -1;
++        _changeCount = -1;
++
++        NSThread *t = [[NSThread alloc] initWithTarget:self
++                                              selector:@selector(readLoop)
++                                                object:nil];
++        t.name = @"clipboard";
++        t.qualityOfService = NSQualityOfServiceUtility;
++        [t start];
++        [t release];
++
++        [[NSNotificationCenter defaultCenter] addObserver:self
++                                                 selector:@selector(share)
++                                                     name:NSWindowDidBecomeKeyNotification
++                                                   object:window];
++        NSTimer *timer = [NSTimer timerWithTimeInterval:0.5 target:self
++                                               selector:@selector(share)
++                                               userInfo:nil repeats:YES];
++        timer.tolerance = 0.2;
++        [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
++    }
++    return self;
++}
++
++- (BOOL)guestListening
++{
++    uint64_t last = qatomic_read(&_lastHello);
++    return last && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - last < CLIP_HELLO_TIMEOUT_NS;
++}
++
++/* Mac to Windows.  Main thread; only while the Windows window has the focus. */
++- (void)share
++{
++    NSPasteboard *pb = clip_pasteboard();
++    NSInteger count;
++    NSArray *types;
++    NSData *payload = nil;
++    uint32_t type = CLIP_TEXT;
++
++    if ((![_window isKeyWindow] && !getenv("QEMU_COCOA_CLIPBOARD_TEST")) ||
++        ![self guestListening]) {
++        return;
++    }
++    count = [pb changeCount];
++    if (count == _changeCount) {
++        return;
++    }
++    types = [pb types];
++    if (![types count]) {
++        return;                 /* cleared, about to be filled: look again */
++    }
++    _changeCount = count;
++
++    /* Password managers mark what they copy; Finder copies are files. */
++    for (NSString *skip in @[ @"org.nspasteboard.ConcealedType",
++                              @"org.nspasteboard.TransientType",
++                              NSPasteboardTypeFileURL ]) {
++        if ([types containsObject:skip]) {
++            return;
++        }
++    }
++    if ([types containsObject:NSPasteboardTypeString]) {
++        payload = [[pb stringForType:NSPasteboardTypeString]
++                      dataUsingEncoding:NSUTF8StringEncoding];
++    } else if ([types containsObject:NSPasteboardTypePNG]) {
++        payload = [pb dataForType:NSPasteboardTypePNG];
++        type = CLIP_PNG;
++    } else if ([types containsObject:NSPasteboardTypeTIFF]) {
++        NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:
++                                    [pb dataForType:NSPasteboardTypeTIFF]];
++        payload = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
++        type = CLIP_PNG;
++    }
++    if ([payload length] && [payload length] <= CLIP_MAX) {
++        [self sendType:type payload:payload];
++    }
++}
++
++- (void)sendType:(uint32_t)type payload:(NSData *)payload
++{
++    dispatch_async(_writer, ^{
++        ClipHeader h = { CLIP_MAGIC, type, (uint32_t)[payload length] };
++        NSMutableData *frame = [NSMutableData dataWithBytes:&h length:sizeof(h)];
++        const uint8_t *p;
++        size_t left;
++
++        [frame appendData:payload];
++        p = [frame bytes];
++        left = [frame length];
++        while (_fd >= 0 && left) {
++            ssize_t n = write(_fd, p, left);
++            if (n < 0 && errno == EINTR) {
++                continue;
++            }
++            if (n <= 0) {
++                /* The guest stopped reading: start over on a new connection. */
++                shutdown(_fd, SHUT_RDWR);
++                qatomic_set(&_lastHello, 0);
++                return;
++            }
++            p += n;
++            left -= n;
++        }
++    });
++}
++
++/* Windows to Mac */
++- (void)receiveType:(uint32_t)type payload:(NSData *)payload
++{
++    if (type == CLIP_HELLO) {
++        BOOL fresh = ![self guestListening];
++        qatomic_set(&_lastHello, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
++        if (fresh) {
++            dispatch_async(dispatch_get_main_queue(), ^{
++                _changeCount = -1;
++                [self share];
++            });
++        }
++        return;
++    }
++    dispatch_async(dispatch_get_main_queue(), ^{
++        NSPasteboard *pb = clip_pasteboard();
++
++        if (type == CLIP_TEXT) {
++            NSString *s = [[[NSString alloc] initWithData:payload
++                                                 encoding:NSUTF8StringEncoding] autorelease];
++            if (![s length]) {
++                return;
++            }
++            [pb clearContents];
++            [pb setString:s forType:NSPasteboardTypeString];
++        } else if (type == CLIP_PNG) {
++            NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:payload];
++            if (!rep) {
++                return;
++            }
++            [pb clearContents];
++            [pb setData:payload forType:NSPasteboardTypePNG];
++            [pb setData:[rep TIFFRepresentation] forType:NSPasteboardTypeTIFF];
++        } else {
++            return;
++        }
++        _changeCount = [pb changeCount];
++    });
++}
++
++static bool clip_read(int fd, void *buf, size_t len)
++{
++    uint8_t *p = buf;
++
++    while (len) {
++        ssize_t n = read(fd, p, len);
++        if (n < 0 && errno == EINTR) {
++            continue;
++        }
++        if (n <= 0) {
++            return false;
++        }
++        p += n;
++        len -= n;
++    }
++    return true;
++}
++
++- (int)connectToGuest
++{
++    struct sockaddr_un addr = { .sun_family = AF_UNIX };
++    struct timeval limit = { .tv_sec = 5 };
++    int one = 1;
++    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
++
++    if (fd < 0 || strlcpy(addr.sun_path, [_path fileSystemRepresentation],
++                          sizeof(addr.sun_path)) >= sizeof(addr.sun_path) ||
++        connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
++        if (fd >= 0) {
++            close(fd);
++        }
++        return -1;
++    }
++    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
++    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof(limit));
++    return fd;
++}
++
++- (void)readLoop
++{
++    for (;;) {
++        @autoreleasepool {
++            int fd = [self connectToGuest];
++            ClipHeader h;
++
++            if (fd < 0) {
++                sleep(1);
++                continue;
++            }
++            dispatch_sync(_writer, ^{ _fd = fd; });
++            while (clip_read(fd, &h, sizeof(h))) {
++                @autoreleasepool {
++                    NSMutableData *payload;
++
++                    /* Cut off mid-frame by a guest restart: find the next one. */
++                    while (h.magic != CLIP_MAGIC || h.length > CLIP_MAX) {
++                        memmove(&h, (uint8_t *)&h + 1, sizeof(h) - 1);
++                        if (!clip_read(fd, (uint8_t *)&h + sizeof(h) - 1, 1)) {
++                            goto closed;
++                        }
++                    }
++                    payload = [NSMutableData dataWithLength:h.length];
++                    if (!payload || !clip_read(fd, [payload mutableBytes], h.length)) {
++                        goto closed;
++                    }
++                    [self receiveType:h.type payload:payload];
++                }
++            }
++closed:
++            qatomic_set(&_lastHello, 0);
++            dispatch_sync(_writer, ^{ _fd = -1; });
++            close(fd);
++            sleep(1);
++        }
++    }
++}
++
++@end
++
++void moltenvm_clipboard_start(NSWindow *window)
++{
++    static MoltenVMClipboard *clipboard;
++    const char *path = getenv("QEMU_COCOA_CLIPBOARD");
++
++    if (!clipboard && path && path[0] == '/') {
++        clipboard = [[MoltenVMClipboard alloc] initWithPath:@(path) window:window];
++    }
++}
+--- a/ui/cocoa.m
++++ b/ui/cocoa.m
+@@ -28,12 +28,14 @@
+ 
+ #import <Cocoa/Cocoa.h>
+ #import <QuartzCore/QuartzCore.h>
++#import <IOSurface/IOSurface.h>
+ #include <crt_externs.h>
+ 
+ #include "qemu/help-texts.h"
+ #include "qemu-main.h"
+ #include "ui/clipboard.h"
+ #include "ui/console.h"
++#include "ui/cocoa-iosurface.h"
+ #include "ui/input.h"
+ #include "ui/kbd-state.h"
+ #include "system/system.h"
+@@ -47,6 +49,7 @@
+ #include "system/blockdev.h"
+ #include "qemu-version.h"
+ #include "qemu/cutils.h"
++#include "qemu/bswap.h"
+ #include "qemu/main-loop.h"
+ #include "qemu/module.h"
+ #include "qemu/error-report.h"
+@@ -63,7 +66,9 @@
+ 
+ #ifdef USE_METAL
+ #include <Metal/Metal.h>
++#include <os/lock.h>
+ #endif
++#include "ui/cocoa-moltenvm.h"
+ 
+ #ifndef MAC_OS_VERSION_14_0
+ #define MAC_OS_VERSION_14_0 140000
+@@ -91,6 +96,17 @@
+ 
+ static DisplayChangeListener dcl;
+ static DisplaySurface *surface;
++static CocoaFrames *active_frames;  /* BQL */
++static QEMUBH *cocoa_refresh_bh;
++static int cocoa_idle_polls;
++static int cocoa_presented;
++static CocoaDirtySlot copy_slot;
++static dispatch_queue_t cocoa_copy_queue;
++static const void * const cocoa_copy_queue_key = &cocoa_copy_queue_key;
++static bool cocoa_teardown;
++static bool cocoa_teardown_done;
++static void cocoa_drain_copy_queue(void);
++static void cocoa_frames_unref(CocoaFrames *f);
+ static QKbdState *kbd;
+ static int cursor_hide = 1;
+ static int left_command_key_enabled = 1;
+@@ -116,13 +132,10 @@
+  * drawFrame: every access must be atomic. */
+ static bool gl_dirty;
+ #ifdef USE_METAL
+-/* One display read of a scanout texture; see cocoa_gl_read_dispatch. */
+-typedef struct CocoaGLRead {
+-    id<MTLTexture> texture;
+-    MTLOrigin origin;
+-    MTLSize size;
+-} CocoaGLRead;
+-static void cocoa_gl_read_done(CocoaGLRead *read);
++static id<MTLTexture> gl_scanout_src;
++static void cocoa_gl_draw_retry(void);
++static int cocoa_gl_frame_take(id<MTLTexture> *texture);
++static void cocoa_gl_frame_release(int slot);
+ #endif
+ static uint32_t gl_scanout_id;
+ static bool gl_scanout_y0_top;
+@@ -301,10 +314,14 @@
+     BOOL isSelfResizing;
+     CFMachPortRef eventsTap;
+     CGColorSpaceRef colorspace;
++    IOSurfaceRef ioSurface;
+     QEMUCursor *cursor;
+     int mouseX;
+     int mouseY;
+     bool mouseOn;
++    BOOL hostCursorHidden;
++    CGImageRef cursorImage;
++    CADisplayLink *displayLink API_AVAILABLE(macos(14.0));
+ }
+ 
+ #ifdef CONFIG_OPENGL
+@@ -321,21 +338,39 @@
+ - (bool) handleEventLocked:(NSEvent *)event;
+ - (void) notifyMouseModeChange;
+ - (BOOL) isMouseGrabbed;
++- (void) updateDisplayLinkRate;
++- (void) showSurface:(IOSurfaceRef)newSurface width:(int)w height:(int)h;
+ - (BOOL) isSelfResizing;
+ - (void) raiseAllKeys;
+ - (void) setScanout:(QemuCocoaViewScanout)scanout;
++- (void) setIOSurface:(IOSurfaceRef)newSurface;
++- (void) layoutInContainer;
++- (void) updateScale;
++- (void) resendUIInfo;
++- (void) fitGuestToWindowIfNeeded;
+ 
+ #ifdef USE_METAL
+ @property (nonatomic,readonly) CAMetalLayer* metalLayer;
+ @property (nonatomic,readonly) id<MTLCommandQueue> commandQueue;
+ 
+ - (void)scanoutMetalTexture:(id<MTLTexture>)metalTexture size:(MTLSize)size;
+-- (void)drawFrame:(CocoaGLRead *)read;
++- (void)drawNewestFrame;
+ #endif
+ @end
+ 
+ QemuCocoaView *cocoaView;
+ 
++/* Window content: black backdrop holding the (possibly letterboxed) output */
++@interface QemuCocoaContainerView : NSView
++@end
++
++@implementation QemuCocoaContainerView
++- (void) resizeSubviewsWithOldSize:(NSSize)oldSize
++{
++    [cocoaView layoutInContainer];
++}
++@end
++
+ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEventRef cgEvent, void *userInfo)
+ {
+     QemuCocoaView *view = userInfo;
+@@ -395,6 +430,10 @@
+ #ifdef CONFIG_OPENGL
+         if (cgl) {
+             _glLayer = [[QemuCGLLayer alloc] init];
++#ifdef USE_METAL
++        } else if (mtlDevice) {
++            _glLayer = [[CAMetalLayer alloc] init];
++#endif
+         } else {
+             _glLayer = [[CALayer alloc] init];
+         }
+@@ -426,6 +465,13 @@
+         CFRelease(eventsTap);
+     }
+ 
++    cocoa_drain_copy_queue();
++
++    if (ioSurface) {
++        CFRelease(ioSurface);
++        ioSurface = NULL;
++    }
++
+     CGColorSpaceRelease(colorspace);
+     [_cursorLayer release];
+     cursor_unref(cursor);
+@@ -444,20 +490,132 @@
+     return YES;
+ }
+ 
+-#ifdef CONFIG_OPENGL
+ - (BOOL)wantsUpdateLayer
+ {
+-    return display_opengl;
++    return display_opengl || ioSurface != NULL;
+ }
+-#endif
+ 
++- (void)setIOSurface:(IOSurfaceRef)newSurface
++{
++    CALayer *layer = [self layer];
++
++    if (ioSurface == newSurface) {
++        return;
++    }
++
++    if (ioSurface) {
++        CFRelease(ioSurface);
++    }
++    ioSurface = newSurface ? (IOSurfaceRef)CFRetain(newSurface) : NULL;
++
++    if (!layer) {
++        return;
++    }
++
++    [CATransaction begin];
++    [CATransaction setDisableActions:YES];
++    if (ioSurface) {
++        CGFloat scale = [self window] ? [[self window] backingScaleFactor] : 1.0;
++        CALayerContentsFilter filter = qatomic_read(&zoom_interpolation) ?
++            kCAFilterLinear : kCAFilterNearest;
++
++        layer.contents = (id)ioSurface;
++        layer.contentsScale = scale > 0 ? scale : 1.0;
++        layer.opaque = YES;
++        layer.magnificationFilter = filter;
++        layer.minificationFilter = filter;
++    } else {
++        layer.contents = nil;
++    }
++    [CATransaction commit];
++}
++
++- (void)updateLayer
++{
++    CALayer *layer = [self layer];
++    CALayerContentsFilter filter;
++
++    if (display_opengl || !ioSurface || !layer) {
++        return;
++    }
++
++    filter = qatomic_read(&zoom_interpolation) ?
++        kCAFilterLinear : kCAFilterNearest;
++
++    [CATransaction begin];
++    [CATransaction setDisableActions:YES];
++    layer.magnificationFilter = filter;
++    layer.minificationFilter = filter;
++    layer.contents = (id)ioSurface;
++    [CATransaction commit];
++}
++
++- (void)viewDidChangeBackingProperties
++{
++    [super viewDidChangeBackingProperties];
++    if (!display_opengl && ioSurface && [self layer]) {
++        CGFloat scale = [self window] ? [[self window] backingScaleFactor] : 1.0;
++
++        [CATransaction begin];
++        [CATransaction setDisableActions:YES];
++        [self layer].contentsScale = scale > 0 ? scale : 1.0;
++        [CATransaction commit];
++    }
++}
++
+ - (void) viewDidMoveToWindow
+ {
+     [self resizeWindow];
++    [self startDisplayLink];
++}
++
++/*
++ * Ask the guest for a new picture in step with the display (up to 120 Hz on
++ * ProMotion) instead of from a millisecond timer that drifts against it.
++ */
++- (void) startDisplayLink
++{
++    if (@available(macOS 14.0, *)) {
++        if (display_opengl || displayLink || ![self window]) {
++            return;
++        }
++        displayLink = [[self displayLinkWithTarget:self
++                                          selector:@selector(displayTick:)] retain];
++        [self updateDisplayLinkRate];
++        [displayLink addToRunLoop:[NSRunLoop mainRunLoop]
++                          forMode:NSRunLoopCommonModes];
++    }
++}
++
++- (void) updateDisplayLinkRate
++{
++    if (@available(macOS 14.0, *)) {
++        float hz = [[[self window] screen] maximumFramesPerSecond] ?: 60;
++
++        displayLink.preferredFrameRateRange =
++            CAFrameRateRangeMake(MIN(60, hz), hz, hz);
++    }
++}
++
++- (void) displayTick:(id)link
++{
++    static unsigned ticks;
++
++    /* Nothing has moved for a few seconds: look only every fourth refresh */
++    if (qatomic_read(&cocoa_idle_polls) > 300 && (++ticks & 3)) {
++        return;
++    }
++    if (cocoa_refresh_bh) {
++        qemu_bh_schedule(cocoa_refresh_bh);
++    }
+ }
+ 
+ - (void) selectConsoleLocked:(unsigned int)index
+ {
++    if (qatomic_read(&cocoa_teardown)) {
++        return;
++    }
++
+     QemuConsole *con = qemu_console_lookup_by_index(index);
+     if (!con) {
+         return;
+@@ -473,20 +631,63 @@
+ 
+ - (void) hideCursor
+ {
+-    if (!cursor_hide) {
++    /* With an absolute pointer, resetCursorRects picks what to show instead */
++    if (!cursor_hide || isAbsoluteEnabled || hostCursorHidden) {
+         return;
+     }
++    hostCursorHidden = YES;
+     [NSCursor hide];
+ }
+ 
+ - (void) unhideCursor
+ {
+-    if (!cursor_hide) {
++    if (!hostCursorHidden) {
+         return;
+     }
++    hostCursorHidden = NO;
+     [NSCursor unhide];
+ }
+ 
++/* The guest handed us its pointer, so the Mac's own can wear its shape. */
++- (BOOL) usesNativeCursor
++{
++    return cursor_hide && isAbsoluteEnabled && mouseOn && cursorImage != NULL;
++}
++
++/*
++ * The Mac's pointer moves with no delay, however busy the guest is. If the
++ * guest draws its own pointer into the picture, show none over the window.
++ */
++- (void) resetCursorRects
++{
++    NSCursor *shape;
++    NSImage *image;
++
++    if (!cursor_hide || !isAbsoluteEnabled) {
++        return;
++    }
++    if ([self usesNativeCursor]) {
++        /* NSCursor uses view points, not backing pixels (bounds == screen) */
++        CGFloat scale = screen.width > 0 ?
++            [self frame].size.width / screen.width : 1;
++        CGFloat cw = MAX(1, cursor->width * scale);
++        CGFloat ch = MAX(1, cursor->height * scale);
++        CGFloat hx = MIN(MAX(0, cursor->hot_x * scale), cw - 1);
++        CGFloat hy = MIN(MAX(0, cursor->hot_y * scale), ch - 1);
++
++        image = [[NSImage alloc] initWithCGImage:cursorImage
++                                            size:NSMakeSize(cw, ch)];
++        shape = [[NSCursor alloc] initWithImage:image
++                                        hotSpot:NSMakePoint(hx, hy)];
++    } else {
++        image = [[NSImage alloc] initWithSize:NSMakeSize(16, 16)];
++        shape = [[NSCursor alloc] initWithImage:image hotSpot:NSZeroPoint];
++    }
++    [self addCursorRect:[self visibleRect] cursor:shape];
++    [shape release];
++    [image release];
++}
++
+ - (void)updateCursorLayout
+ {
+     [CATransaction begin];
+@@ -508,16 +709,21 @@
+         [self.cursorLayer setPosition:position];
+     }
+ 
+-    [self.cursorLayer setHidden:!mouseOn];
++    [self.cursorLayer setHidden:!mouseOn || [self usesNativeCursor]];
+     [CATransaction commit];
+ }
+ 
+ - (void)setMouseX:(int)x y:(int)y on:(bool)on
+ {
++    BOOL toggled = mouseOn != on;
++
+     mouseX = x;
+     mouseY = y;
+     mouseOn = on;
+     [self updateCursorLayout];
++    if (toggled) {
++        [[self window] invalidateCursorRectsForView:self];
++    }
+ }
+ 
+ - (void)setCursor:(QEMUCursor *)given_cursor
+@@ -529,17 +735,20 @@
+     cursor = given_cursor;
+ 
+     if (!cursor) {
++        CGImageRelease(cursorImage);
++        cursorImage = NULL;
++        [self updateCursorLayout];
++        [[self window] invalidateCursorRectsForView:self];
+         return;
+     }
+ 
+     cursor_ref(cursor);
+ 
+-    provider = CGDataProviderCreateWithData(
+-        NULL,
+-        cursor->data,
+-        cursor->width * cursor->height * 4,
+-        NULL
+-    );
++    /* A copy: the images made from it can outlive this QEMUCursor */
++    CFDataRef pixels = CFDataCreate(NULL, (const UInt8 *)cursor->data,
++                                    cursor->width * cursor->height * 4);
++    provider = CGDataProviderCreateWithCFData(pixels);
++    CFRelease(pixels);
+ 
+     image = CGImageCreate(
+         cursor->width, //width
+@@ -559,15 +768,28 @@
+     [CATransaction begin];
+     [CATransaction setDisableActions:YES];
+     [self.cursorLayer setContents:(id)image];
++    CGImageRelease(cursorImage);
++    cursorImage = image;
+     [self updateCursorLayout];
+     [CATransaction commit];
+-    CGImageRelease(image);
++    [[self window] invalidateCursorRectsForView:self];
+ }
+ 
+ - (void) drawRect:(NSRect) rect
+ {
++    uint64_t draw_t0 = 0;
++    static int perf_enabled = -1;
++
+     COCOA_DEBUG("QemuCocoaView: drawRect\n");
+ 
++    if (perf_enabled < 0) {
++        const char *env = getenv("QEMU_COCOA_PERF_LOG");
++        perf_enabled = (env && env[0] && env[0] != '0') ? 1 : 0;
++    }
++    if (perf_enabled) {
++        draw_t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    }
++
+     // get CoreGraphic context
+     CGContextRef viewContextRef = [[NSGraphicsContext currentContext] CGContext];
+     BQL_LOCK_GUARD();
+@@ -622,6 +844,12 @@
+     }
+     CGImageRelease (imageRef);
+     CGDataProviderRelease(dataProviderRef);
++
++    if (perf_enabled) {
++        uint64_t dt_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - draw_t0;
++        fprintf(stderr, "[perf] cocoa_drawRect_ns=%" PRIu64 " w=%d h=%d\n",
++                dt_ns, w, h);
++    }
+ }
+ 
+ - (NSSize)fixAspectRatio:(NSSize)max
+@@ -670,8 +898,50 @@
+     return size;
+ }
+ 
++/* Area of the container view the guest output may occupy */
++- (NSRect) availableRect
++{
++    NSView *container = [self superview];
++
++    return container ? [container safeAreaRect] : [self frame];
++}
++
++- (BOOL) isFreeform
++{
++    return ([[self window] styleMask] & NSWindowStyleMaskResizable) != 0;
++}
++
++/*
++ * Centre the guest output in the container. In zoom-to-fit mode the window
++ * keeps whatever shape the user gave it and the output is letterboxed until
++ * the guest switches to the size reported by updateUIInfo.
++ */
++- (void) layoutInContainer
++{
++    NSRect avail = [self availableRect];
++    NSSize fit = avail.size;
++
++    if (![self superview] || screen.width <= 0 || screen.height <= 0) {
++        return;
++    }
++    if ([self isFreeform]) {
++        fit = [self fixAspectRatio:avail.size];
++    }
++    [self setFrame:NSMakeRect(avail.origin.x + floor((avail.size.width - fit.width) / 2),
++                              avail.origin.y + floor((avail.size.height - fit.height) / 2),
++                              fit.width, fit.height)];
++    [self updateScale];
++}
++
+ - (void) resizeWindow
+ {
++    if ([self isFreeform]) {
++        /* Setting increments also clears any content aspect ratio */
++        [[self window] setContentResizeIncrements:NSMakeSize(1, 1)];
++        [self layoutInContainer];
++        return;
++    }
++
+     /* setContentSize: delivers windowDidResize synchronously */
+     isSelfResizing = YES;
+ 
+@@ -684,13 +954,9 @@
+ 
+         [[self window] setContentSize:NSMakeSize(width, height)];
+         [[self window] center];
+-    } else if ([[self window] styleMask] & NSWindowStyleMaskFullScreen) {
+-        [[self window] setContentSize:[self fixAspectRatio:[self screenSafeAreaSize]]];
+-        [[self window] center];
+-    } else {
+-        [[self window] setContentSize:[self fixAspectRatio:[self frame].size]];
+     }
+ 
++    [self layoutInContainer];
+     isSelfResizing = NO;
+ }
+ 
+@@ -698,16 +964,35 @@
+ {
+     if (display_opengl) {
+ #ifdef CONFIG_OPENGL
+-        if (self.scanout != QemuCocoaViewScanoutGL) {
++        CGFloat scale = ([self window] ? [[self window] backingScaleFactor] : 0) ?: 1.0;
++
++        [CATransaction begin];
++        [CATransaction setDisableActions:YES];
++        if (self.scanout != QemuCocoaViewScanoutGL ||
++            ([self window].styleMask & NSWindowStyleMaskResizable)) {
+             [self.glLayer setFrame:[self.layer bounds]];
+         }
+-        [self.glLayer setContentsScale:[[self window] backingScaleFactor]];
++        [self.glLayer setContentsScale:scale];
+ #ifdef USE_METAL
+-        [self.metalLayer setContentsScale:[[self window] backingScaleFactor]];
++        if (self.scanout == QemuCocoaViewScanoutMetal &&
++            ([self window].styleMask & NSWindowStyleMaskResizable)) {
++            [self.metalLayer setFrame:[self.layer bounds]];
++        }
++        [self.metalLayer setContentsScale:scale];
+ #endif
++        [CATransaction commit];
++        qatomic_set(&gl_dirty, true);
+ #endif
+     } else {
+         [self setBoundsSize:NSMakeSize(screen.width, screen.height)];
++        if (ioSurface && [self layer]) {
++            CGFloat scale = [self window] ? [[self window] backingScaleFactor] : 1.0;
++
++            [CATransaction begin];
++            [CATransaction setDisableActions:YES];
++            [self layer].contentsScale = scale > 0 ? scale : 1.0;
++            [CATransaction commit];
++        }
+     }
+ 
+     [self updateCursorLayout];
+@@ -716,11 +1001,12 @@
+ #pragma clang diagnostic push
+ #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+ 
+-- (void) updateUIInfoLocked
++- (void) updateUIInfoLockedForce:(BOOL)force
+ {
+     /* Must be called with the BQL, i.e. via updateUIInfo */
+     NSSize frameSize;
+     QemuUIInfo info = { 0 };
++    CGFloat backingScale = 1.0;
+ 
+     if (!qemu_console_is_graphic(dcl.con)) {
+         return;
+@@ -732,19 +1018,33 @@
+         NSSize screenSize = [[[self window] screen] frame].size;
+         CGSize screenPhysicalSize = CGDisplayScreenSize(display);
+         bool isFullscreen = ([[self window] styleMask] & NSWindowStyleMaskFullScreen) != 0;
+-        CVDisplayLinkRef displayLink;
++        CVDisplayLinkRef cvLink;
+ 
+-        frameSize = isFullscreen ? [self screenSafeAreaSize] : [self frame].size;
++        backingScale = [[self window] backingScaleFactor] ?: 1.0;
++        if ([self isFreeform]) {
++            frameSize = [self availableRect].size;
++        } else {
++            frameSize = isFullscreen ? [self screenSafeAreaSize] : [self frame].size;
++        }
+ 
+-        if (!CVDisplayLinkCreateWithCGDisplay(display, &displayLink)) {
+-            CVTime period = CVDisplayLinkGetNominalOutputVideoRefreshPeriod(displayLink);
+-            CVDisplayLinkRelease(displayLink);
++        if (!CVDisplayLinkCreateWithCGDisplay(display, &cvLink)) {
++            CVTime period = CVDisplayLinkGetNominalOutputVideoRefreshPeriod(cvLink);
++            CVDisplayLinkRelease(cvLink);
+             if (!(period.flags & kCVTimeIsIndefinite)) {
+-                update_displaychangelistener(&dcl,
++                /* With a display link the timer only polls the clipboard */
++                update_displaychangelistener(&dcl, displayLink ? 100 :
+                                              1000 * period.timeValue / period.timeScale);
+                 info.refresh_rate = (int64_t)1000 * period.timeScale / period.timeValue;
+             }
+         }
++        if (@available(macOS 12.0, *)) {
++            NSInteger maxHz = [[[self window] screen] maximumFramesPerSecond];
++            if (maxHz > 0) {
++                info.refresh_rate = (int64_t)maxHz * 1000;
++                update_displaychangelistener(&dcl, displayLink ? 100 :
++                                             MAX(1, (int)(1000 / maxHz)));
++            }
++        }
+ 
+         info.width_mm = frameSize.width / screenSize.width * screenPhysicalSize.width;
+         info.height_mm = frameSize.height / screenSize.height * screenPhysicalSize.height;
+@@ -757,16 +1057,28 @@
+     info.xoff = 0;
+     info.yoff = 0;
+     if (hidpi) {
+-        info.width = frameSize.width * [[self window] backingScaleFactor];
+-        info.height = frameSize.height * [[self window] backingScaleFactor];
++        info.width = MAX(16U, ((uint32_t)(frameSize.width * backingScale)) & ~1U);
++        info.height = MAX(16U, ((uint32_t)(frameSize.height * backingScale)) & ~1U);
+     } else {
+-        info.width = frameSize.width;
+-        info.height = frameSize.height;
++        info.width = MAX(16U, ((uint32_t)frameSize.width) & ~1U);
++        info.height = MAX(16U, ((uint32_t)frameSize.height) & ~1U);
++        /* Report 96 DPI in 1x mode so Windows stays at 100% instead of double-zooming */
++        info.width_mm = (uint32_t)(info.width * 25.4 / 96.0);
++        info.height_mm = (uint32_t)(info.height * 25.4 / 96.0);
+     }
+ 
+-    dpy_set_ui_info(dcl.con, &info, TRUE);
++    if (force) {
++        dpy_resend_ui_info(dcl.con, &info, FALSE);
++    } else {
++        dpy_set_ui_info(dcl.con, &info, TRUE);
++    }
+ }
+ 
++- (void) updateUIInfoLocked
++{
++    [self updateUIInfoLockedForce:NO];
++}
++
+ #pragma clang diagnostic pop
+ 
+ - (void) updateUIInfo
+@@ -784,8 +1096,41 @@
+     }
+ 
+     with_bql(^{
+-        [self updateUIInfoLocked];
++        [self updateUIInfoLockedForce:NO];
+     });
++}
++
++- (void) resendUIInfo
++{
++    if (!allow_events || qatomic_read(&cocoa_teardown)) {
++        return;
++    }
++
++    with_bql(^{
++        [self updateUIInfoLockedForce:YES];
++    });
++}
++
++- (void) fitGuestToWindowIfNeeded
++{
++    if (![self isFreeform] || ![self window] || qatomic_read(&cocoa_teardown)) {
++        return;
++    }
++    NSSize avail = [self availableRect].size;
++    CGFloat scale = hidpi ? ([[self window] backingScaleFactor] ?: 1.0) : 1.0;
++    int targetW = (int)(((uint32_t)(avail.width * scale)) & ~1U);
++    int targetH = (int)(((uint32_t)(avail.height * scale)) & ~1U);
++    if (abs(screen.width - targetW) > 4 || abs(screen.height - targetH) > 4) {
++        [self resendUIInfo];
++    }
++}
++
++- (void) showSurface:(IOSurfaceRef)newSurface width:(int)w height:(int)h
++{
++    [self setIOSurface:newSurface];
++    if (w != screen.width || h != screen.height) {
++        [self updateScreenWidth:w height:h];
++    }
+ }
+ 
+ - (void) updateScreenWidth:(int)w height:(int)h
+@@ -1168,12 +1513,14 @@
+ 
+     with_bql(^{
+         if (isAbsoluteEnabled) {
+-            CGFloat d = (CGFloat)screen.height / [self frame].size.height;
+-            NSPoint p = [event locationInWindow];
++            NSSize size = [self bounds].size;
++            NSPoint p = [self convertPoint:[event locationInWindow] fromView:nil];
++            CGFloat x = p.x * screen.width / size.width;
++            CGFloat y = p.y * screen.height / size.height;
+ 
+             /* Note that the origin for Cocoa mouse coords is bottom left, not top left. */
+-            qemu_input_queue_abs(dcl.con, INPUT_AXIS_X, p.x * d, 0, screen.width);
+-            qemu_input_queue_abs(dcl.con, INPUT_AXIS_Y, screen.height - p.y * d, 0, screen.height);
++            qemu_input_queue_abs(dcl.con, INPUT_AXIS_X, x, 0, screen.width);
++            qemu_input_queue_abs(dcl.con, INPUT_AXIS_Y, screen.height - y, 0, screen.height);
+         } else {
+             qemu_input_queue_rel(dcl.con, INPUT_AXIS_X, [event deltaX]);
+             qemu_input_queue_rel(dcl.con, INPUT_AXIS_Y, [event deltaY]);
+@@ -1255,10 +1602,9 @@
+ {
+     COCOA_DEBUG("QemuCocoaView: grabMouse\n");
+ 
+-    if (qemu_name)
+-        [[self window] setTitle:[NSString stringWithFormat:@"QEMU %s - (Press  " UC_CTRL_KEY " " UC_ALT_KEY " G  to release Mouse)", qemu_name]];
+-    else
+-        [[self window] setTitle:@"QEMU - (Press  " UC_CTRL_KEY " " UC_ALT_KEY " G  to release Mouse)"];
++    if (!isAbsoluteEnabled) {
++        [[self window] setTitle:[NSString stringWithFormat:@"%s - (Press  " UC_CTRL_KEY " " UC_ALT_KEY " G  to release Mouse)", qemu_name ?: "QEMU"]];
++    }
+     [self hideCursor];
+     CGAssociateMouseAndMouseCursorPosition(isAbsoluteEnabled);
+     isMouseGrabbed = TRUE; // while isMouseGrabbed = TRUE, QemuCocoaApp sends all events to [cocoaView handleEvent:]
+@@ -1268,10 +1614,7 @@
+ {
+     COCOA_DEBUG("QemuCocoaView: ungrabMouse\n");
+ 
+-    if (qemu_name)
+-        [[self window] setTitle:[NSString stringWithFormat:@"QEMU %s", qemu_name]];
+-    else
+-        [[self window] setTitle:@"QEMU"];
++    [[self window] setTitle:[NSString stringWithUTF8String:qemu_name ?: "QEMU"]];
+     [self unhideCursor];
+     CGAssociateMouseAndMouseCursorPosition(TRUE);
+     isMouseGrabbed = FALSE;
+@@ -1288,6 +1631,7 @@
+     }
+ 
+     isAbsoluteEnabled = tIsAbsoluteEnabled;
++    [[self window] invalidateCursorRectsForView:self];
+ 
+     if (isMouseGrabbed) {
+         if (isAbsoluteEnabled) {
+@@ -1357,6 +1701,9 @@
+     COCOA_DEBUG("QemuCocoaView: scanoutMetalTexture(%p) size:(%d, %d)\n",
+                 metalTexture, size.width, size.height);
+     if (metalTexture) {
++        if ((int)size.width != screen.width || (int)size.height != screen.height) {
++            [self updateScreenWidth:(int)size.width height:(int)size.height];
++        }
+         CGFloat scale = self.window.backingScaleFactor;
+         /*
+          * With zoom-to-fit the layer fills the view and Core Animation scales
+@@ -1383,43 +1730,120 @@
+             self.metalLayer.frame = frame;
+             self.metalLayer.drawableSize = drawableSize;
+         }
++        BOOL enteringMetal = (self.scanout != QemuCocoaViewScanoutMetal);
+         self.scanout = QemuCocoaViewScanoutMetal;
++        if (enteringMetal && [self isFreeform]) {
++            for (int delaySec = 2; delaySec <= 6; delaySec += 4) {
++                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
++                                             (int64_t)delaySec * NSEC_PER_SEC),
++                               dispatch_get_main_queue(), ^{
++                    [self fitGuestToWindowIfNeeded];
++                });
++            }
++        }
+     }
+ }
+ 
+-- (void)drawFrame:(CocoaGLRead *)read
++- (void)setDrawableForTexture:(id<MTLTexture>)texture
+ {
+-    @autoreleasepool {
+-        id<CAMetalDrawable> drawable = [self.metalLayer nextDrawable];
+-        if (!drawable) {
+-            /*
+-             * The refresh that dispatched us already consumed gl_dirty, so
+-             * re-arm it to retry on the next tick.  Otherwise the frame is
+-             * dropped and the display keeps the stale image until the guest
+-             * flushes again.
++    CGSize size = CGSizeMake(texture.width, texture.height);
++
++    /* Copies must match; a newer frame can overtake scanoutMetalTexture. */
++    if (self.metalLayer.pixelFormat != texture.pixelFormat) {
++        self.metalLayer.pixelFormat = texture.pixelFormat;
++    }
++    if (!CGSizeEqualToSize(self.metalLayer.drawableSize, size)) {
++        self.metalLayer.drawableSize = size;
++    }
++}
++
++/* Saves a thumbnail from the frame being shown, entirely off the BQL. */
++- (void)previewTexture:(id<MTLTexture>)texture with:(id<MTLCommandBuffer>)commandBuffer
++{
++    NSUInteger w = texture.width, h = texture.height, stride = w * 4;
++    id<MTLBuffer> buffer;
++    id<MTLBlitCommandEncoder> blit;
++
++    if (texture.pixelFormat != MTLPixelFormatBGRA8Unorm &&
++        texture.pixelFormat != MTLPixelFormatBGRA8Unorm_sRGB) {
++        return;
++    }
++    if (!moltenvm_preview_due()) {
++        return;
++    }
++    buffer = [texture.device newBufferWithLength:stride * h
++                                         options:MTLResourceStorageModeShared];
++    if (!buffer) {
++        moltenvm_preview_cancel();
++        return;
++    }
++    blit = [commandBuffer blitCommandEncoder];
++    [blit copyFromTexture:texture
++              sourceSlice:0
++              sourceLevel:0
++             sourceOrigin:MTLOriginMake(0, 0, 0)
++               sourceSize:MTLSizeMake(w, h, 1)
++                 toBuffer:buffer
++        destinationOffset:0
++   destinationBytesPerRow:stride
++ destinationBytesPerImage:stride * h];
++    [blit endEncoding];
++    [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> cb) {
++        void *copy = cb.status == MTLCommandBufferStatusCompleted ?
++                     malloc(stride * h) : NULL;
++        if (copy) {
++            memcpy(copy, [buffer contents], stride * h);
++            moltenvm_preview_write(copy, (int)w, (int)h, stride);
++        } else {
++            moltenvm_preview_cancel();
++        }
++        [buffer release];
++    }];
++}
++
++/* Shows the newest copied frame, if it has not been shown already. */
++- (void)drawNewestFrame
++{
++    @autoreleasepool {
++        id<MTLTexture> texture;
++        id<CAMetalDrawable> drawable;
++        id<MTLCommandBuffer> commandBuffer;
++        id<MTLBlitCommandEncoder> blit;
++        int slot = cocoa_gl_frame_take(&texture);
++
++        if (slot < 0) {
++            return;
++        }
++        [self setDrawableForTexture:texture];
++        drawable = [self.metalLayer nextDrawable];
++        if (!drawable || drawable.texture.width != texture.width ||
++            drawable.texture.height != texture.height) {
++            /*
++             * Retry on the next refresh.  Otherwise the frame is dropped and
++             * the display keeps the stale image until the guest flushes again.
+              */
++            cocoa_gl_frame_release(slot);
+             qatomic_set(&gl_dirty, true);
+-            cocoa_gl_read_done(read);
+             return;
+         }
+ 
+-        id<MTLCommandBuffer> commandBuffer = [self.commandQueue commandBuffer];
+-        id<MTLBlitCommandEncoder> blit = [commandBuffer blitCommandEncoder];
+-
+-        [blit copyFromTexture:read->texture
++        commandBuffer = [self.commandQueue commandBuffer];
++        blit = [commandBuffer blitCommandEncoder];
++        [blit copyFromTexture:texture
+                   sourceSlice:0
+                   sourceLevel:0
+-                 sourceOrigin:read->origin
+-                   sourceSize:read->size
++                 sourceOrigin:MTLOriginMake(0, 0, 0)
++                   sourceSize:MTLSizeMake(texture.width, texture.height, 1)
+                     toTexture:drawable.texture
+              destinationSlice:0
+              destinationLevel:0
+-            destinationOrigin:(MTLOrigin){0,0,0}];
+-
++            destinationOrigin:MTLOriginMake(0, 0, 0)];
+         [blit endEncoding];
++        [self previewTexture:texture with:commandBuffer];
+ 
+         [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+-            cocoa_gl_read_done(read);
++            cocoa_gl_frame_release(slot);
++            cocoa_gl_draw_retry();
+         }];
+         [commandBuffer presentDrawable:drawable];
+         [commandBuffer commit];
+@@ -1501,8 +1925,13 @@
+         }
+         [window setAcceptsMouseMovedEvents:YES];
+         [window setCollectionBehavior:NSWindowCollectionBehaviorFullScreenPrimary];
+-        [window setTitle:qemu_name ? [NSString stringWithFormat:@"QEMU %s", qemu_name] : @"QEMU"];
+-        [window setContentView:cocoaView];
++        [window setTitle:[NSString stringWithUTF8String:qemu_name ?: "QEMU"]];
++        NSView *container = [[[QemuCocoaContainerView alloc] initWithFrame:frame] autorelease];
++        [container setWantsLayer:YES];
++        [container layer].backgroundColor = CGColorGetConstantColor(kCGColorBlack);
++        [container addSubview:cocoaView];
++        [window setContentView:container];
++        [window makeFirstResponder:cocoaView];
+         [window makeKeyAndOrderFront:self];
+         [window center];
+         [window setDelegate: self];
+@@ -1547,6 +1976,9 @@
+ {
+     COCOA_DEBUG("QemuCocoaAppController: applicationWillTerminate\n");
+ 
++    [cocoaView setIOSurface:NULL];
++    cocoa_drain_copy_queue();
++
+     with_bql(^{
+         shutdown_action = SHUTDOWN_ACTION_POWEROFF;
+         qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_UI);
+@@ -1574,6 +2006,7 @@
+ 
+ - (void)windowDidChangeScreen:(NSNotification *)notification
+ {
++    [cocoaView updateDisplayLinkRate];
+     [cocoaView updateUIInfo];
+ }
+ 
+@@ -1587,12 +2020,15 @@
+ 
+ - (void)windowDidEnterFullScreen:(NSNotification *)notification
+ {
++    [cocoaView resizeWindow];
++    [cocoaView updateUIInfo];
+     [cocoaView grabMouse];
+ }
+ 
+ - (void)windowDidExitFullScreen:(NSNotification *)notification
+ {
+     [cocoaView resizeWindow];
++    [cocoaView updateUIInfo];
+     [cocoaView ungrabMouse];
+ }
+ 
+@@ -1703,6 +2139,9 @@
+     qatomic_set(&zoom_interpolation, !zoom_interpolation);
+     [sender setState:zoom_interpolation ? NSControlStateValueOn :
+                                           NSControlStateValueOff];
++    if (!display_opengl) {
++        [cocoaView setNeedsDisplay:YES];
++    }
+ }
+ 
+ /* Displays the console on the screen */
+@@ -1840,12 +2279,23 @@
+ {
+     NSAlert *alert = [NSAlert new];
+     [alert autorelease];
+-    [alert setMessageText: @"Are you sure you want to quit QEMU?"];
++    [alert setMessageText: [NSString stringWithFormat:@"Shut down \u201c%s\u201d?", qemu_name ?: "this virtual machine"]];
++    [alert setInformativeText: @"Shut Down asks Windows to close everything and turn off. "
++        "Turn Off Now is like pulling the plug: unsaved work is lost."];
++    [alert addButtonWithTitle: @"Shut Down"];
+     [alert addButtonWithTitle: @"Cancel"];
+-    [alert addButtonWithTitle: @"Quit"];
+-    if([alert runModal] == NSAlertSecondButtonReturn) {
++    [alert addButtonWithTitle: @"Turn Off Now"];
++    switch ([alert runModal]) {
++    case NSAlertFirstButtonReturn:
++        [[cocoaView window] setTitle:[NSString stringWithFormat:@"%s \u2014 Shutting down\u2026",
++                                      qemu_name ?: "QEMU"]];
++        with_bql(^{
++            qemu_system_powerdown_request();
++        });
++        return NO;
++    case NSAlertThirdButtonReturn:
+         return YES;
+-    } else {
++    default:
+         return NO;
+     }
+ }
+@@ -2230,13 +2680,366 @@
+ 
+ 
+ #pragma mark qemu
+-static void cocoa_update(DisplayChangeListener *dcl,
+-                         int x, int y, int w, int h)
++static bool cocoa_perf_log_enabled(void)
+ {
+-    NSRect rect = NSMakeRect(x, surface_height(surface) - y - h, w, h);
++    static int enabled = -1;
++    if (enabled < 0) {
++        const char *env = getenv("QEMU_COCOA_PERF_LOG");
++        enabled = (env && env[0] && env[0] != '0') ? 1 : 0;
++    }
++    return enabled != 0;
++}
+ 
++static dispatch_queue_t cocoa_get_copy_queue(void)
++{
++    static dispatch_once_t once;
++
++    dispatch_once(&once, ^{
++        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
++            DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
++        cocoa_copy_queue = dispatch_queue_create("org.qemu.cocoa.iosurface-copy",
++                                                 attr);
++        dispatch_queue_set_specific(cocoa_copy_queue, cocoa_copy_queue_key,
++                                    (void *)cocoa_copy_queue_key, NULL);
++    });
++    return cocoa_copy_queue;
++}
++
++static void cocoa_drain_copy_queue(void)
++{
++    bool locked = bql_locked();
++    dispatch_queue_t queue;
++
++    if (!locked) {
++        bql_lock();
++    }
++    qatomic_set(&cocoa_teardown, true);
++    copy_slot.pending_valid = false;
++    queue = cocoa_copy_queue;
++    /*
++     * Drop the BQL before draining the serial queue: an in-flight
++     * cocoa_copy_pending() worker must re-acquire the BQL to unref its
++     * pixman image and clear copy_slot.in_flight.
++     */
++    bql_unlock();
++
++    if (queue &&
++        dispatch_get_specific(cocoa_copy_queue_key) != cocoa_copy_queue_key) {
++        dispatch_sync(queue, ^{});
++    }
++
++    if (locked) {
++        bql_lock();
++    }
++}
++
++static void cocoa_teardown_display(void)
++{
++    if (cocoa_teardown_done) {
++        return;
++    }
++
++    if (dcl.ds) {
++        unregister_displaychangelistener(&dcl);
++    }
++    cocoa_drain_copy_queue();
++
++    if (cocoa_teardown_done) {
++        return;
++    }
++    cocoa_teardown_done = true;
++
++    cocoa_frames_unref(active_frames);
++    active_frames = NULL;
++    surface = NULL;
++
++    if (cocoa_perf_log_enabled()) {
++        fprintf(stderr, "[perf] cocoa_teardown coalesced=%" PRIu64 "\n",
++                copy_slot.coalesced_copies);
++    }
++
++    /*
++     * Detach the view's IOSurface asynchronously so teardown never deadlocks
++     * if applicationWillTerminate: is already sleeping on the main thread.
++     */
++    dispatch_async(dispatch_get_main_queue(), ^{
++        [cocoaView setIOSurface:NULL];
++    });
++}
++
++static void cocoa_vm_state_change(void *opaque, bool running, RunState state)
++{
++    if (!running && state == RUN_STATE_SHUTDOWN) {
++        cocoa_teardown_display();
++    }
++}
++
++static void cocoa_exit_notify(Notifier *notifier, void *data)
++{
++    cocoa_teardown_display();
++}
++
++static Notifier cocoa_exit_notifier = {
++    .notify = cocoa_exit_notify,
++};
++
++static IOSurfaceRef cocoa_create_iosurface(int width, int height)
++{
++    int bytes_per_element = 4;
++    int32_t pixel_format = 'BGRA';
++    CFNumberRef cf_width = CFNumberCreate(kCFAllocatorDefault,
++                                          kCFNumberIntType, &width);
++    CFNumberRef cf_height = CFNumberCreate(kCFAllocatorDefault,
++                                           kCFNumberIntType, &height);
++    CFNumberRef cf_bpe = CFNumberCreate(kCFAllocatorDefault,
++                                        kCFNumberIntType,
++                                        &bytes_per_element);
++    CFNumberRef cf_fmt = CFNumberCreate(kCFAllocatorDefault,
++                                        kCFNumberSInt32Type, &pixel_format);
++    IOSurfaceRef io_surface = NULL;
++
++    if (cf_width && cf_height && cf_bpe && cf_fmt) {
++        const void *keys[] = {
++            kIOSurfaceWidth,
++            kIOSurfaceHeight,
++            kIOSurfaceBytesPerElement,
++            kIOSurfacePixelFormat,
++        };
++        const void *values[] = {
++            cf_width,
++            cf_height,
++            cf_bpe,
++            cf_fmt,
++        };
++        CFDictionaryRef props = CFDictionaryCreate(
++            kCFAllocatorDefault,
++            keys,
++            values,
++            ARRAY_SIZE(keys),
++            &kCFTypeDictionaryKeyCallBacks,
++            &kCFTypeDictionaryValueCallBacks);
++        if (props) {
++            io_surface = IOSurfaceCreate(props);
++            CFRelease(props);
++        }
++    }
++
++    if (cf_width) {
++        CFRelease(cf_width);
++    }
++    if (cf_height) {
++        CFRelease(cf_height);
++    }
++    if (cf_bpe) {
++        CFRelease(cf_bpe);
++    }
++    if (cf_fmt) {
++        CFRelease(cf_fmt);
++    }
++
++    if (io_surface) {
++        IOSurfaceSetValue(io_surface, kIOSurfaceColorSpace, kCGColorSpaceSRGB);
++    }
++
++    return io_surface;
++}
++
++/* refs is protected by the BQL */
++static void cocoa_frames_unref(CocoaFrames *f)
++{
++    if (f && --f->refs == 0) {
++        for (int i = 0; i < COCOA_FRAME_BUFFERS; i++) {
++            if (f->buf[i]) {
++                CFRelease(f->buf[i]);
++            }
++        }
++        g_free(f);
++    }
++}
++
++static CocoaFrames *cocoa_frames_new(int width, int height)
++{
++    CocoaFrames *f = g_new0(CocoaFrames, 1);
++
++    f->refs = 1;
++    f->width = width;
++    f->height = height;
++    f->newest = -1;
++    for (int i = 0; i < COCOA_FRAME_BUFFERS; i++) {
++        f->buf[i] = cocoa_create_iosurface(width, height);
++        if (!f->buf[i]) {
++            cocoa_frames_unref(f);
++            return NULL;
++        }
++    }
++    return f;
++}
++
++/* Once a second: how many updates arrived, and how many changed the picture */
++static void cocoa_perf_frame(bool changed)
++{
++    static uint64_t t0;
++    static int polled, distinct;
++    uint64_t now;
++
++    if (!cocoa_perf_log_enabled()) {
++        return;
++    }
++    now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    polled++;
++    distinct += changed;
++    if (now - t0 >= NANOSECONDS_PER_SECOND) {
++        double secs = (now - t0) / 1e9;
++        if (t0) {
++            fprintf(stderr, "[perf] fps updates=%.1f changed=%.1f shown=%.1f\n",
++                    polled / secs, distinct / secs,
++                    qatomic_xchg(&cocoa_presented, 0) / secs);
++        }
++        t0 = now;
++        polled = distinct = 0;
++    }
++}
++
++static void cocoa_copy_pending(void)
++{
++    pixman_image_t *img = NULL;
++    CocoaFrames *frames = NULL;
++
++    for (;;) {
++        IOSurfaceRef io_surface = NULL;
++        CocoaRect changed;
++        const uint8_t *src_base = NULL;
++        pixman_format_code_t fmt = 0;
++        int src_stride = 0;
++        int surf_w = 0;
++        int surf_h = 0;
++        int cx = 0, cy = 0, cw = 0, ch = 0;
++        uint64_t coalesced = 0;
++        uint64_t copy_t0 = 0;
++
++        {
++            BQL_LOCK_GUARD();
++            if (img) {
++                qemu_pixman_image_unref(img);
++                img = NULL;
++            }
++            cocoa_frames_unref(frames);
++            frames = NULL;
++            if (qatomic_read(&cocoa_teardown) || display_opengl ||
++                !surface || !surface->image || !active_frames ||
++                active_frames->width != surface_width(surface) ||
++                active_frames->height != surface_height(surface)) {
++                copy_slot.pending_valid = false;
++                copy_slot.in_flight = false;
++                return;
++            }
++
++            surf_w = surface_width(surface);
++            surf_h = surface_height(surface);
++            if (!cocoa_dirty_slot_pop(&copy_slot, surf_w, surf_h,
++                                      &cx, &cy, &cw, &ch)) {
++                return;
++            }
++
++            src_base = surface_data(surface);
++            src_stride = surface_stride(surface);
++            fmt = surface_format(surface);
++            coalesced = copy_slot.coalesced_copies;
++            img = pixman_image_ref(surface->image);
++            frames = active_frames;
++            frames->refs++;
++        }
++
++        /* Run the pixel copy completely outside the BQL. */
++        if (cocoa_perf_log_enabled()) {
++            copy_t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++        }
++        io_surface = cocoa_frames_render(frames, src_base, src_stride, fmt,
++                                         cx, cy, cw, ch, &changed);
++        cocoa_perf_frame(io_surface != NULL);
++        if (!io_surface) {
++            qatomic_inc(&cocoa_idle_polls);
++            continue;
++        }
++        qatomic_set(&cocoa_idle_polls, 0);
++        if (cocoa_perf_log_enabled()) {
++            uint64_t dt_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - copy_t0;
++            fprintf(stderr,
++                    "[perf] cocoa_copy_ns=%" PRIu64 " w=%d h=%d coalesced=%" PRIu64 "\n",
++                    dt_ns, changed.x1 - changed.x0, changed.y1 - changed.y0,
++                    coalesced);
++        }
++
++        CFRetain(io_surface);
++        dispatch_async(dispatch_get_main_queue(), ^{
++            if (!qatomic_read(&cocoa_teardown)) {
++                /* A new guest resolution takes effect with its first frame */
++                [cocoaView showSurface:io_surface width:surf_w height:surf_h];
++                qatomic_inc(&cocoa_presented);
++            }
++            CFRelease(io_surface);
++        });
++    }
++}
++
++static void cocoa_schedule_copy_locked(int x0, int y0, int x1, int y1,
++                                       bool replace)
++{
++    if (qatomic_read(&cocoa_teardown)) {
++        return;
++    }
++
++    /*
++     * Bound copy lag to at most one in-flight copy plus one merged pending
++     * slot: never enqueue another block while a worker is already running.
++     */
++    if (cocoa_dirty_slot_push(&copy_slot, x0, y0, x1, y1, replace)) {
++        dispatch_async(cocoa_get_copy_queue(), ^{
++            cocoa_copy_pending();
++        });
++    }
++}
++
++static void cocoa_update(DisplayChangeListener *dcl,
++                         int x, int y, int w, int h)
++{
++    int surf_w, surf_h;
++    int64_t x0, y0, x1, y1;
++    int cx, cy, cw, ch;
++    NSRect rect;
++
+     COCOA_DEBUG("qemu_cocoa: cocoa_update\n");
+ 
++    if (qatomic_read(&cocoa_teardown) || !surface) {
++        return;
++    }
++
++    surf_w = surface_width(surface);
++    surf_h = surface_height(surface);
++    if (surf_w <= 0 || surf_h <= 0 || w <= 0 || h <= 0) {
++        return;
++    }
++
++    x0 = MAX((int64_t)x, 0);
++    y0 = MAX((int64_t)y, 0);
++    x1 = MIN((int64_t)x + (int64_t)w, (int64_t)surf_w);
++    y1 = MIN((int64_t)y + (int64_t)h, (int64_t)surf_h);
++    if (x1 <= x0 || y1 <= y0) {
++        return;
++    }
++
++    cx = (int)x0;
++    cy = (int)y0;
++    cw = (int)(x1 - x0);
++    ch = (int)(y1 - y0);
++
++    if (!display_opengl && active_frames) {
++        cocoa_schedule_copy_locked(cx, cy, cx + cw, cy + ch, false);
++        return;
++    }
++
++    rect = NSMakeRect(cx, surf_h - cy - ch, cw, ch);
++
+     dispatch_async(dispatch_get_main_queue(), ^{
+         [cocoaView setNeedsDisplayInRect:rect];
+     });
+@@ -2247,23 +3050,118 @@
+ {
+     COCOA_DEBUG("qemu_cocoa: cocoa_switch\n");
+ 
++    if (qatomic_read(&cocoa_teardown)) {
++        return;
++    }
++
+     surface = new_surface;
+ 
++    if (!display_opengl) {
++        if (cocoa_surface_supports_iosurface(new_surface)) {
++            int w = surface_width(new_surface);
++            int h = surface_height(new_surface);
++
++            /*
++             * Keep the buffers if dimensions are unchanged (e.g. virtio-gpu
++             * buffer flips); otherwise replace them.
++             */
++            if (!active_frames || active_frames->width != w ||
++                active_frames->height != h) {
++                cocoa_frames_unref(active_frames);
++                active_frames = cocoa_frames_new(w, h);
++            }
++            if (active_frames) {
++                cocoa_schedule_copy_locked(0, 0, w, h, true);
++                return;
++            }
++        } else {
++            cocoa_frames_unref(active_frames);
++            active_frames = NULL;
++        }
++        copy_slot.pending_valid = false;
++    }
++
+     dispatch_async(dispatch_get_main_queue(), ^{
+-        BQL_LOCK_GUARD();
+-        int w = surface_width(surface);
+-        int h = surface_height(surface);
++        int w = 0;
++        int h = 0;
+ 
+-        [cocoaView updateScreenWidth:w height:h];
++        {
++            BQL_LOCK_GUARD();
++            if (qatomic_read(&cocoa_teardown)) {
++                return;
++            }
++            if (surface) {
++                w = surface_width(surface);
++                h = surface_height(surface);
++            }
++        }
++
++        if (!display_opengl) {
++            [cocoaView setIOSurface:NULL];
++        }
++        if (w > 0 && h > 0) {
++            [cocoaView updateScreenWidth:w height:h];
++        }
++        if (!display_opengl) {
++            [cocoaView setNeedsDisplay:YES];
++        }
+     });
+ }
+ 
++/* Runs in the main loop with the BQL, once per refresh of the Mac's display */
++static void cocoa_refresh_bh_cb(void *opaque)
++{
++    if (!qatomic_read(&cocoa_teardown)) {
++        graphic_hw_update(dcl.con);
++    }
++}
++
++/* Thumbnail of a 2D picture: a few sampled pixels, so it is cheap with the BQL */
++static void cocoa_preview_surface(void)
++{
++    int sw, sh, w, h, step;
++    uint32_t *out;
++
++    if (!surface || qatomic_read(&cocoa_teardown)) {
++        return;
++    }
++#ifdef USE_METAL
++    if (gl_scanout_src) {
++        return;
++    }
++#endif
++    sw = surface_width(surface);
++    sh = surface_height(surface);
++    if (sw < 2 || sh < 2 || surface_bytes_per_pixel(surface) != 4 ||
++        !moltenvm_preview_due()) {
++        return;
++    }
++    step = MAX(1, (sw + 719) / 720);
++    w = sw / step;
++    h = sh / step;
++    out = h > 0 ? malloc((size_t)w * h * 4) : NULL;
++    if (!out) {
++        moltenvm_preview_cancel();
++        return;
++    }
++    for (int y = 0; y < h; y++) {
++        const uint32_t *src = (const uint32_t *)
++            ((const uint8_t *)surface_data(surface) +
++             (size_t)surface_stride(surface) * y * step);
++        for (int x = 0; x < w; x++) {
++            out[(size_t)y * w + x] = src[x * step];
++        }
++    }
++    moltenvm_preview_write(out, w, h, (size_t)w * 4);
++}
++
+ static void cocoa_refresh(DisplayChangeListener *dcl)
+ {
+     NSAutoreleasePool * pool = [[NSAutoreleasePool alloc] init];
+ 
+     COCOA_DEBUG("qemu_cocoa: cocoa_refresh\n");
+     graphic_hw_update(dcl->con);
++    cocoa_preview_surface();
+ 
+     if (cbchangecount != [[NSPasteboard generalPasteboard] changeCount]) {
+         qemu_clipboard_info_unref(cbinfo);
+@@ -2404,45 +3302,159 @@
+ static id<MTLTexture> gl_scanout_src;
+ static MTLOrigin gl_scanout_origin;
+ static MTLSize gl_scanout_size;
+-static bool gl_read_inflight;
++/*
++ * The guest reuses a scanout texture soon after it flips away from it, and
++ * nothing tells us when, so every flush copies the texture right away, on the
++ * thread that received the flush.  The main thread, which can be busy or wait
++ * for a drawable, then shows the newest copy at its own pace.
++ *
++ * Copies and presents share one command queue, so a slot that is reused while
++ * its previous commands are still running is written after they finish.
++ */
++#define COCOA_GL_FRAMES 3
++static struct {
++    id<MTLTexture> texture;     /* changed by the IO thread while !busy */
++    bool busy;
++} gl_frames[COCOA_GL_FRAMES];
++static int gl_newest = -1;      /* copied but not shown yet */
++static id<MTLCommandBuffer> gl_last_copy;       /* protected by the BQL */
++static os_unfair_lock gl_frames_lock = OS_UNFAIR_LOCK_INIT;
+ 
+ static void cocoa_gl_read_dispatch(void);
+ 
+-static void cocoa_gl_read_done_bh(void *opaque)
++static int cocoa_gl_frame_take(id<MTLTexture> *texture)
+ {
+-    CocoaGLRead *read = opaque;
++    int slot;
+ 
+-    gl_read_inflight = false;
+-    [read->texture release];
+-    g_free(read);
++    os_unfair_lock_lock(&gl_frames_lock);
++    slot = gl_newest;
++    gl_newest = -1;
++    if (slot >= 0) {
++        *texture = gl_frames[slot].texture;
++    }
++    os_unfair_lock_unlock(&gl_frames_lock);
++    return slot;
++}
+ 
++static void cocoa_gl_frame_release(int slot)
++{
++    os_unfair_lock_lock(&gl_frames_lock);
++    gl_frames[slot].busy = false;
++    os_unfair_lock_unlock(&gl_frames_lock);
++}
++
++static void cocoa_gl_draw_retry_bh(void *opaque)
++{
+     if (gl_scanout_src && qatomic_xchg(&gl_dirty, false)) {
+         cocoa_gl_read_dispatch();
+     }
+ }
+ 
+-static void cocoa_gl_read_done(CocoaGLRead *read)
++static void cocoa_gl_draw_retry(void)
+ {
+-    aio_bh_schedule_oneshot(qemu_get_aio_context(), cocoa_gl_read_done_bh,
+-                            read);
++    if (qatomic_read(&gl_dirty)) {
++        aio_bh_schedule_oneshot(qemu_get_aio_context(), cocoa_gl_draw_retry_bh,
++                                NULL);
++    }
+ }
+ 
++static id<MTLTexture> cocoa_gl_frame_texture(int slot)
++{
++    id<MTLTexture> t = gl_frames[slot].texture;
++
++    if (!t || t.width != gl_scanout_size.width ||
++        t.height != gl_scanout_size.height ||
++        t.pixelFormat != gl_scanout_src.pixelFormat) {
++        MTLTextureDescriptor *d = [MTLTextureDescriptor
++            texture2DDescriptorWithPixelFormat:gl_scanout_src.pixelFormat
++                                         width:gl_scanout_size.width
++                                        height:gl_scanout_size.height
++                                     mipmapped:NO];
++        d.storageMode = MTLStorageModePrivate;
++        d.usage = MTLTextureUsageShaderRead;
++        [t release];
++        t = [gl_scanout_src.device newTextureWithDescriptor:d];
++        gl_frames[slot].texture = t;
++    }
++    return t;
++}
++
++/* Called with the BQL */
+ static void cocoa_gl_read_dispatch(void)
+ {
+-    CocoaGLRead *read = g_new(CocoaGLRead, 1);
++    @autoreleasepool {
++        id<MTLCommandBuffer> commandBuffer;
++        id<MTLBlitCommandEncoder> blit;
++        id<MTLTexture> copy;
++        int slot = -1;
++        int unseen;
+ 
+-    read->texture = [gl_scanout_src retain];
+-    read->origin = gl_scanout_origin;
+-    read->size = gl_scanout_size;
+-    gl_read_inflight = true;
+-    dispatch_async(dispatch_get_main_queue(), ^{
+-        [cocoaView drawFrame:read];
+-    });
++        os_unfair_lock_lock(&gl_frames_lock);
++        for (int i = 0; i < COCOA_GL_FRAMES; i++) {
++            if (!gl_frames[i].busy) {
++                gl_frames[i].busy = true;
++                slot = i;
++                break;
++            }
++        }
++        os_unfair_lock_unlock(&gl_frames_lock);
++        if (slot < 0) {
++            /* Everything is on its way to the display; retried when done. */
++            qatomic_set(&gl_dirty, true);
++            return;
++        }
++        copy = cocoa_gl_frame_texture(slot);
++        if (!copy) {
++            cocoa_gl_frame_release(slot);
++            return;
++        }
++
++        commandBuffer = [cocoaView.commandQueue commandBuffer];
++        blit = [commandBuffer blitCommandEncoder];
++        [blit copyFromTexture:gl_scanout_src
++                  sourceSlice:0
++                  sourceLevel:0
++                 sourceOrigin:gl_scanout_origin
++                   sourceSize:gl_scanout_size
++                    toTexture:copy
++             destinationSlice:0
++             destinationLevel:0
++            destinationOrigin:MTLOriginMake(0, 0, 0)];
++        [blit endEncoding];
++        [commandBuffer commit];
++        [gl_last_copy release];
++        gl_last_copy = [commandBuffer retain];
++
++        os_unfair_lock_lock(&gl_frames_lock);
++        unseen = gl_newest;
++        gl_newest = slot;
++        if (unseen >= 0) {
++            gl_frames[unseen].busy = false;
++        }
++        os_unfair_lock_unlock(&gl_frames_lock);
++        if (unseen < 0) {
++            dispatch_async(dispatch_get_main_queue(), ^{
++                [cocoaView drawNewestFrame];
++            });
++        }
++    }
+ }
+ 
+ static void cocoa_gl_scanout_set(id<MTLTexture> texture,
+                                  MTLOrigin origin, MTLSize size)
+ {
++    if (gl_last_copy) {
++        /*
++         * The guest may draw into the displaced texture once this flip is
++         * accepted.  Its copy is a frame old and nearly always finished;
++         * waiting for the rare late one keeps half-drawn frames off screen.
++         */
++        if (gl_last_copy.status < MTLCommandBufferStatusCompleted) {
++            [gl_last_copy waitUntilCompleted];
++        }
++        [gl_last_copy release];
++        gl_last_copy = nil;
++    }
+     [gl_scanout_src release];
+     gl_scanout_src = [texture retain];
+     gl_scanout_origin = origin;
+@@ -2473,10 +3485,12 @@
+ 
+ static void cocoa_gl_render(void)
+ {
+-    NSSize size = [cocoaView convertSizeToBacking:[cocoaView frame].size];
++    CGFloat scale = cocoaView.glLayer.contentsScale ?: 1.0;
++    CGSize layerSize = cocoaView.glLayer.bounds.size;
+     GLint filter = qatomic_read(&zoom_interpolation) ? GL_LINEAR : GL_NEAREST;
+ 
+-    glViewport(0, 0, size.width, size.height);
++    glViewport(0, 0, (GLsizei)(layerSize.width * scale),
++               (GLsizei)(layerSize.height * scale));
+ 
+     if (gl_scanout_id) {
+         glBindFramebuffer(GL_FRAMEBUFFER_EXT, 0);
+@@ -2499,11 +3513,7 @@
+ #ifdef USE_METAL
+         if (cocoaView.scanout == QemuCocoaViewScanoutMetal) {
+             if (gl_scanout_src) {
+-                if (gl_read_inflight) {
+-                    qatomic_set(&gl_dirty, true);
+-                } else {
+-                    cocoa_gl_read_dispatch();
+-                }
++                cocoa_gl_read_dispatch();
+             }
+         } else
+ #endif
+@@ -2562,9 +3572,13 @@
+ #endif
+     {
+         dispatch_async(dispatch_get_main_queue(), ^{
+-            CGFloat scale = cocoaView.window.backingScaleFactor;
++            CGFloat scale = cocoaView.window.backingScaleFactor ?: 1.0;
++            [cocoaView updateScreenWidth:(int)w height:(int)h];
+             cocoaView.glLayer.contentsScale = scale;
+-            cocoaView.glLayer.frame = CGRectMake(0, 0, w / scale, h / scale);
++            cocoaView.glLayer.frame =
++                ([cocoaView window].styleMask & NSWindowStyleMaskResizable) ?
++                [cocoaView.layer bounds] :
++                CGRectMake(0, 0, w / scale, h / scale);
+             cocoaView.scanout = QemuCocoaViewScanoutGL;
+         });
+     }
+@@ -2575,7 +3589,7 @@
+                                    uint32_t w, uint32_t h)
+ {
+ #ifdef USE_METAL
+-    if (gl_scanout_src && !gl_read_inflight) {
++    if (gl_scanout_src) {
+         qatomic_set(&gl_dirty, false);
+         cocoa_gl_read_dispatch();
+         return;
+@@ -2720,7 +3734,19 @@
+     }
+ 
+     if (opts->u.cocoa.has_zoom_to_fit && opts->u.cocoa.zoom_to_fit) {
+-        [cocoaView window].styleMask |= NSWindowStyleMaskResizable;
++        NSWindow *win = [cocoaView window];
++        NSSize avail = [[win screen] ?: [NSScreen mainScreen] visibleFrame].size;
++        NSString *saved = [NSString stringWithFormat:@"MoltenVM %s", qemu_name ?: "VM"];
++
++        win.styleMask |= NSWindowStyleMaskResizable;
++        [win setContentMinSize:NSMakeSize(640, 400)];
++        if (![win setFrameUsingName:saved]) {
++            [win setContentSize:NSMakeSize(MIN(1440, avail.width * 0.9),
++                                           MIN(900, avail.height * 0.85))];
++            [win center];
++        }
++        [win setFrameAutosaveName:saved];
++        [cocoaView resizeWindow];
+     }
+ 
+     zoom_interpolation = opts->u.cocoa.has_zoom_interpolation &&
+@@ -2741,8 +3767,12 @@
+     add_console_menu_entries();
+     addRemovableDevicesMenuItems();
+ 
++    cocoa_refresh_bh = qemu_bh_new(cocoa_refresh_bh_cb, NULL);
++
+     // register vga output callbacks
+     register_displaychangelistener(&dcl);
++    qemu_add_vm_change_state_handler(cocoa_vm_state_change, NULL);
++    qemu_add_exit_notifier(&cocoa_exit_notifier);
+     qemu_add_mouse_mode_change_notifier(&mouse_mode_change_notifier);
+     [cocoaView notifyMouseModeChange];
+     [cocoaView updateUIInfo];
+@@ -2750,6 +3780,7 @@
+     qemu_event_init(&cbevent, false);
+     cbowner = [[QemuCocoaPasteboardTypeOwner alloc] init];
+     qemu_clipboard_peer_register(&cbpeer);
++    moltenvm_clipboard_start([cocoaView window]);
+ 
+     [pool release];
+ 
+--- a/ui/console.c
++++ b/ui/console.c
+@@ -768,7 +768,19 @@
+      */
+     con->ui_info = *info;
+     timer_mod(con->ui_timer,
+-              qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + (delay ? 1000 : 0));
++              qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + (delay ? 300 : 0));
++    return 0;
++}
++
++int dpy_resend_ui_info(QemuConsole *con, QemuUIInfo *info, bool delay)
++{
++    if (!dpy_ui_info_supported(con)) {
++        return -1;
++    }
++
++    con->ui_info = *info;
++    timer_mod(con->ui_timer,
++              qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + (delay ? 300 : 0));
+     return 0;
+ }
+ 
+--- a/ui/meson.build
++++ b/ui/meson.build
+@@ -29,7 +29,7 @@
+ if host_os == 'linux'
+   system_ss.add(files('input-linux.c', 'udmabuf.c'))
+ endif
+-system_ss.add(when: cocoa, if_true: files('cocoa.m'))
++system_ss.add(when: cocoa, if_true: files('cocoa.m', 'cocoa-moltenvm.m'))
+ 
+ vnc_ss = ss.source_set()
+ vnc_ss.add(files(

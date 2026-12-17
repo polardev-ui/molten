@@ -1,0 +1,16 @@
+.DS_Store
+.build/
+dist/
+qemu/src/
+qemu/build/
+qemu/runtime/
+gfx/src/
+gfx/prefix/
+gfx/driver/
+gfx/llvm/
+gfx/angle*
+gfx/*-build/
+*.log
+*.iso
+*.dmg
+__pycache__/
