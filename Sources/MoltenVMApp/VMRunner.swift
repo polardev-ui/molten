@@ -12,14 +12,22 @@ final class VMRunner: ObservableObject {
     @Published private(set) var previews: [String: NSImage] = [:]
     /// MoltenVM Tools is running inside Windows, so Windows is installed and set up.
     @Published private(set) var toolsReady: Set<String> = []
+    /// What those tools say about their version.
+    @Published private var toolsVersion: [String: Int] = [:]
     @Published var problem: Problem?
     private var runningSince: [String: Date] = [:]
     private var previewDates: [String: Date] = [:]
     private var processes: [String: Process] = [:]
     private var stoppingSince: [String: Date] = [:]
+    /// Machines to start again once they are off.
+    private var restarting: [String: VMConfig] = [:]
+    /// This Mac is short on memory, so it squeezes Windows' memory and Windows stalls.
+    @Published private(set) var isMacLowOnMemory = false
+    private var lowMemoryUntil = Date.distantPast
 
     func phase(_ vm: VMConfig) -> VMPhase { phases[vm.id] ?? .off }
     func isOn(_ vm: VMConfig) -> Bool { phase(vm) != .off }
+    func isRestarting(_ vm: VMConfig) -> Bool { restarting[vm.id] != nil }
     /// Windows was asked to shut down a while ago and is still on.
     func isSlowToStop(_ vm: VMConfig) -> Bool {
         phase(vm) == .stopping && (stoppingSince[vm.id].map { Date().timeIntervalSince($0) > 25 } ?? false)
@@ -29,6 +37,11 @@ final class VMRunner: ObservableObject {
     func isMissingTools(_ vm: VMConfig) -> Bool {
         phase(vm) == .running && !toolsReady.contains(vm.id)
             && (runningSince[vm.id].map { Date().timeIntervalSince($0) > 180 } ?? false)
+    }
+
+    /// The tools in Windows are older than the ones on the disc in this app.
+    func hasOldTools(_ vm: VMConfig) -> Bool {
+        toolsReady.contains(vm.id) && (toolsVersion[vm.id].map { $0 < Runtime.toolsVersion } ?? false)
     }
 
     func start(_ vm: VMConfig) {
@@ -105,7 +118,7 @@ final class VMRunner: ObservableObject {
         }
         try fm.createDirectory(at: vm.logDir, withIntermediateDirectories: true)
         if vm.tpm { try fm.createDirectory(at: vm.tpmDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]) }
-        for s in [vm.qmpSocket, vm.tpmSocket, vm.toolsSocket] { try? fm.removeItem(atPath: s) }
+        for s in [vm.qmpSocket, vm.tpmSocket, vm.toolsSocket, vm.toolsVersionFile] { try? fm.removeItem(atPath: s) }
     }
 
     private func fail(_ vm: VMConfig, _ message: String, _ log: URL) {
@@ -118,6 +131,7 @@ final class VMRunner: ObservableObject {
         stoppingSince[vm.id] = nil
         forget(vm)
         guard status != 0 else { return }
+        restarting[vm.id] = nil
         let text = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
         let last = text.split(separator: "\n").filter { !$0.contains("[perf]") }.suffix(3).joined(separator: "\n")
         problem = Problem(title: "\u{201c}\(vm.name)\u{201d} stopped unexpectedly",
@@ -128,19 +142,40 @@ final class VMRunner: ObservableObject {
         phases[vm.id] = .off
         runningSince[vm.id] = nil
         toolsReady.remove(vm.id)
+        toolsVersion[vm.id] = nil
+        if restarting[vm.id] != nil {
+            Task {
+                // The security chip's process ends a moment after the machine.
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                if let again = restarting.removeValue(forKey: vm.id) { start(again) }
+            }
+        }
     }
 
     func shutDown(_ vm: VMConfig) {
+        restarting[vm.id] = nil
+        askToShutDown(vm)
+    }
+
+    private func askToShutDown(_ vm: VMConfig) {
         phases[vm.id] = .stopping
         stoppingSince[vm.id] = Date()
         Task { _ = await QMP(socket: vm.qmpSocket).send("system_powerdown") }
     }
 
+    /// A reset would cut Windows off while it is writing files, so this shuts it down properly and
+    /// starts it again. Only Setup, which ignores the power button, is reset.
     func restart(_ vm: VMConfig) {
-        Task { _ = await QMP(socket: vm.qmpSocket).send("system_reset") }
+        if vm.isInstalling {
+            Task { _ = await QMP(socket: vm.qmpSocket).send("system_reset") }
+        } else {
+            restarting[vm.id] = vm
+            askToShutDown(vm)
+        }
     }
 
     func turnOff(_ vm: VMConfig) {
+        restarting[vm.id] = nil
         let proc = processes[vm.id]
         Task {
             let ok = await QMP(socket: vm.qmpSocket).send("quit") != nil
@@ -152,6 +187,11 @@ final class VMRunner: ObservableObject {
 
     /// Called every couple of seconds while the window is open.
     func refresh(_ vms: [VMConfig]) async {
+        // macOS's own verdict: 1 is normal, 2 a warning, 4 critical. Don't let the notice flicker.
+        var level: Int32 = 1, size = MemoryLayout<Int32>.size
+        sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &size, nil, 0)
+        if level > 1 { lowMemoryUntil = Date().addingTimeInterval(60) }
+        if isMacLowOnMemory != (Date() < lowMemoryUntil) { isMacLowOnMemory.toggle() }
         for vm in vms {
             let qmp = QMP(socket: vm.qmpSocket)
             let alive = FileManager.default.fileExists(atPath: vm.qmpSocket) ? await qmp.send("query-status") != nil : false
@@ -165,6 +205,9 @@ final class VMRunner: ObservableObject {
                 if ready != toolsReady.contains(vm.id) {
                     if ready { toolsReady.insert(vm.id) } else { toolsReady.remove(vm.id) }
                 }
+                let text = try? String(contentsOfFile: vm.toolsVersionFile, encoding: .utf8)
+                let version = text.flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                if version != toolsVersion[vm.id] { toolsVersion[vm.id] = version }
             } else if processes[vm.id] == nil, now == .running || now == .stopping {
                 forget(vm)
             }

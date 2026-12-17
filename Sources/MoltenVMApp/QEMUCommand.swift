@@ -82,7 +82,10 @@ enum QEMUCommand {
         var env = ProcessInfo.processInfo.environment
         env["QEMU_COCOA_PERF_LOG"] = vm.enablePerfLog ? "1" : nil
         env["QEMU_COCOA_PREVIEW"] = vm.previewURL.path
-        env["QEMU_COCOA_CLIPBOARD"] = vm.clipboard ? vm.toolsSocket : nil
+        env["QEMU_COCOA_TOOLS"] = vm.toolsSocket
+        env["QEMU_COCOA_TOOLS_VERSION"] = vm.toolsVersionFile
+        env["QEMU_COCOA_CLIPBOARD"] = vm.clipboard ? nil : "0"
+        env["QEMU_COCOA_POINTER"] = vm.macPointer ? nil : "0"
         if vm.gpu3D && Runtime.has3DGPU {
             env["ANGLE_DEFAULT_PLATFORM"] = "metal"
             env["DYLD_FRAMEWORK_PATH"] = Runtime.frameworks

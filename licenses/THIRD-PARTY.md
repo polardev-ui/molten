@@ -6,7 +6,7 @@ The full licence texts are in this folder. "Modified" parts come with a patch in
 | --- | --- | --- | --- |
 | QEMU, UTM edition (modified) | 8ab298bc | GPL-2.0 | https://github.com/utmapp/qemu, patch `qemu/moltenvm-qemu.patch` |
 | DXMT (modified) | 1fe2e752 | LGPL-2.1-or-later | https://github.com/utmapp/dxmt, patch `gfx/dxmt-shared-texture.patch` |
-| virglrenderer | dd0652b1 | MIT | https://github.com/utmapp/virglrenderer |
+| virglrenderer (modified) | dd0652b1 | MIT | https://github.com/utmapp/virglrenderer, patch `gfx/virglrenderer-spare-workers.patch` |
 | libepoxy | bf985874 | MIT | https://github.com/utmapp/libepoxy |
 | ANGLE (from WebKit) | ed78ab6e | BSD-3-Clause | https://github.com/utmapp/WebKit |
 | EDK2 firmware (logo changed) | as shipped with QEMU | BSD-2-Clause-Patent and others | https://github.com/tianocore/edk2 |

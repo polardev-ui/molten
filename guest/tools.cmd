@@ -23,6 +23,8 @@ net stop MoltenVMTools >>"%LOG%" 2>&1
 taskkill /f /im MoltenVMTools.exe >>"%LOG%" 2>&1
 ping -n 2 127.0.0.1 >nul
 copy /y "%~dp0MoltenVM\MoltenVMTools.exe" "%DST%\" >>"%LOG%" 2>&1
+rem The old copy may have been lending its pointer to the Mac when it was ended.
+"%DST%\MoltenVMTools.exe" giveback
 sc create MoltenVMTools binPath= "\"%DST%\MoltenVMTools.exe\" service" start= auto DisplayName= "MoltenVM Tools" >>"%LOG%" 2>&1
 sc failure MoltenVMTools reset= 60 actions= restart/2000/restart/10000/restart/60000 >>"%LOG%" 2>&1
 sc start MoltenVMTools >>"%LOG%" 2>&1

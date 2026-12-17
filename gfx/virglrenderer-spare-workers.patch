@@ -1,0 +1,554 @@
+diff --git a/server/render_client.c b/server/render_client.c
+index 65aafd1..056f01d 100644
+--- a/server/render_client.c
++++ b/server/render_client.c
+@@ -122,6 +122,20 @@ render_client_worker_thread(void *thread_data)
+ 
+ #endif /* ENABLE_RENDER_SERVER_WORKER_THREAD */
+ 
++/* macOS can tear down a socket that is being passed to another process if the
++ * sender closes its copy before the receiver has picked it up: the kernel's
++ * collector for descriptors in flight takes it for an unreachable one, and the
++ * receiver gets a socket that reads as disconnected.  So the copy is kept until
++ * the client's next request, which shows that it has read the reply.
++ */
++static void
++render_client_hold_fd(struct render_client *client, int fd)
++{
++   if (client->held_fd >= 0)
++      close(client->held_fd);
++   client->held_fd = fd;
++}
++
+ static bool
+ render_client_create_context(struct render_client *client,
+                              const struct render_client_op_create_context_request *req,
+@@ -135,6 +149,16 @@ render_client_create_context(struct render_client *client,
+       return false;
+    }
+ 
++   struct render_context_args ctx_args;
++   init_context_args(&ctx_args, client->init_flags, req, -1);
++
++   rec->worker = render_worker_jail_use_spare(srv->worker_jail, &ctx_args, out_remote_fd);
++   if (rec->worker) {
++      rec->ctx_id = req->ctx_id;
++      list_addtail(&rec->head, &client->context_records);
++      return true;
++   }
++
+    int socket_fds[2];
+    if (!render_socket_pair(socket_fds)) {
+       free(rec);
+@@ -143,9 +167,7 @@ render_client_create_context(struct render_client *client,
+    }
+    int ctx_fd = socket_fds[0];
+    int remote_fd = socket_fds[1];
+-
+-   struct render_context_args ctx_args;
+-   init_context_args(&ctx_args, client->init_flags, req, ctx_fd);
++   ctx_args.ctx_fd = ctx_fd;
+ 
+ #ifdef ENABLE_RENDER_SERVER_WORKER_THREAD
+    rec->worker = render_worker_create(srv->worker_jail, render_client_worker_thread,
+@@ -228,7 +250,11 @@ render_client_dispatch_create_context(struct render_client *client,
+ 
+    ok = render_socket_send_reply_with_fds(&client->socket, &reply, sizeof(reply),
+                                           &remote_fd, 1);
++#ifdef __APPLE__
++   render_client_hold_fd(client, remote_fd);
++#else
+    close(remote_fd);
++#endif
+ 
+    return ok;
+ }
+@@ -288,6 +314,8 @@ render_client_dispatch(struct render_client *client)
+    if (!render_socket_receive_request(&client->socket, &req, sizeof(req), &req_size))
+       return false;
+ 
++   render_client_hold_fd(client, -1);
++
+    if (req.header.op >= RENDER_CLIENT_OP_COUNT) {
+       render_log("invalid client op %d", req.header.op);
+       return false;
+@@ -317,6 +345,7 @@ render_client_destroy(struct render_client *client)
+       render_client_clear_records(client);
+    }
+ 
++   render_client_hold_fd(client, -1);
+    render_socket_fini(&client->socket);
+    free(client);
+ }
+@@ -331,6 +360,7 @@ render_client_create(struct render_server *srv, int client_fd)
+ 
+    client->server = srv;
+    render_socket_init(&client->socket, client_fd);
++   client->held_fd = -1;
+ 
+    list_inithead(&client->context_records);
+ 
+diff --git a/server/render_client.h b/server/render_client.h
+index 214ba20..fc7fa21 100644
+--- a/server/render_client.h
++++ b/server/render_client.h
+@@ -15,6 +15,9 @@ struct render_client {
+    uint32_t init_flags;
+ 
+    struct list_head context_records;
++
++   /* see render_client_hold_fd */
++   int held_fd;
+ };
+ 
+ struct render_client *
+diff --git a/server/render_context.c b/server/render_context.c
+index 91f187c..d52d8c4 100644
+--- a/server/render_context.c
++++ b/server/render_context.c
+@@ -454,18 +454,57 @@ render_context_init(struct render_context *ctx, const struct render_context_args
+    return true;
+ }
+ 
++/* The expensive part of starting a worker is loading the backend's libraries,
++ * and the client blocks on it.  A spare worker has done that already.
++ */
++static bool
++render_context_wait_for_args(const struct render_context_args *spare,
++                             struct render_context_args *out_args)
++{
++   struct render_socket socket;
++   render_socket_init(&socket, spare->spare_fd);
++
++   size_t size = 0;
++   if (!render_socket_receive_request(&socket, out_args, sizeof(*out_args), &size)) {
++      close(spare->spare_fd);
++      return false;
++   }
++   if (size != sizeof(*out_args) || out_args->init_flags != spare->init_flags) {
++      render_log("invalid arguments for a spare worker");
++      close(spare->spare_fd);
++      return false;
++   }
++
++   out_args->ctx_name[sizeof(out_args->ctx_name) - 1] = '\0';
++   out_args->ctx_fd = spare->spare_fd;
++   out_args->spare_fd = 0;
++   return true;
++}
++
+ bool
+ render_context_main(const struct render_context_args *args)
+ {
+    struct render_context ctx;
+ 
+-   assert(args->valid && args->ctx_id && args->ctx_fd >= 0);
++   assert(args->valid);
+ 
+    if (!render_state_init(args->init_flags)) {
+-      close(args->ctx_fd);
++      close(args->spare_fd > 0 ? args->spare_fd : args->ctx_fd);
+       return false;
+    }
+ 
++   struct render_context_args late_args;
++   if (args->spare_fd > 0) {
++      if (!render_context_wait_for_args(args, &late_args)) {
++         /* the server is gone, or no longer needs this worker */
++         render_state_fini();
++         return true;
++      }
++      args = &late_args;
++   }
++
++   assert(args->ctx_id && args->ctx_fd >= 0);
++
+    if (!render_context_init(&ctx, args)) {
+       render_state_fini();
+       close(args->ctx_fd);
+diff --git a/server/render_context.h b/server/render_context.h
+index c6c563f..02d8047 100644
+--- a/server/render_context.h
++++ b/server/render_context.h
+@@ -56,6 +56,13 @@ struct render_context_args {
+ 
+    /* render_context_main always takes ownership even on errors */
+    int ctx_fd;
++
++   /* A worker started ahead of time: it brings up its backend, waits on this
++    * socket for the arguments of the context it is to serve, and then serves
++    * the context on the same socket.  Only init_flags is valid until the
++    * arguments arrive.  Zero means unused.
++    */
++   int spare_fd;
+ };
+ 
+ bool
+diff --git a/server/render_server.c b/server/render_server.c
+index efa7313..ab3ee6d 100644
+--- a/server/render_server.c
++++ b/server/render_server.c
+@@ -16,6 +16,9 @@
+ 
+ #define RENDER_SERVER_MAX_WORKER_COUNT 256
+ 
++/* how long the client has to be quiet before a spare worker is started */
++#define RENDER_SERVER_QUIET_MS 20
++
+ enum render_server_poll_type {
+    RENDER_SERVER_POLL_SOCKET = 0,
+    RENDER_SERVER_POLL_SIGCHLD /* optional */,
+@@ -42,15 +45,27 @@ render_server_init_poll_fds(struct render_server *srv,
+ }
+ 
+ static bool
+-render_server_poll(UNUSED struct render_server *srv,
++render_server_poll(struct render_server *srv,
+                    struct pollfd *poll_fds,
+                    int poll_fd_count)
+ {
++   /* Start spare workers only in a quiet moment, one at a time, so that they
++    * never hold up a client that is waiting for a context.
++    */
++   const bool refill = render_worker_jail_wants_spare(srv->worker_jail);
++
+    int ret;
+    do {
+-      ret = poll(poll_fds, poll_fd_count, -1);
++      ret = poll(poll_fds, poll_fd_count, refill ? RENDER_SERVER_QUIET_MS : -1);
+    } while (ret < 0 && (errno == EINTR || errno == EAGAIN));
+ 
++   if (!ret && refill) {
++      render_worker_jail_add_spare(srv->worker_jail);
++      for (int i = 0; i < poll_fd_count; i++)
++         poll_fds[i].revents = 0;
++      return true;
++   }
++
+    if (ret <= 0) {
+       render_log("failed to poll in the main loop");
+       return false;
+@@ -113,6 +128,7 @@ render_server_parse_options(struct render_server *srv, int argc, char **argv)
+       OPT_WORKER_CONTEXT_ID,
+       OPT_WORKER_CONTEXT_NAME,
+       OPT_WORKER_CONTEXT_FD,
++      OPT_WORKER_SPARE_FD,
+       OPT_COUNT,
+    };
+    static const struct option options[] = {
+@@ -127,6 +143,7 @@ render_server_parse_options(struct render_server *srv, int argc, char **argv)
+       { "worker-context-id", required_argument, NULL, OPT_WORKER_CONTEXT_ID },
+       { "worker-context-name", required_argument, NULL, OPT_WORKER_CONTEXT_NAME },
+       { "worker-context-fd", required_argument, NULL, OPT_WORKER_CONTEXT_FD },
++      { "worker-spare-fd", required_argument, NULL, OPT_WORKER_SPARE_FD },
+       { NULL, 0, NULL, 0 }
+    };
+    static_assert(OPT_COUNT <= 'z', "");
+@@ -162,6 +179,9 @@ render_server_parse_options(struct render_server *srv, int argc, char **argv)
+       case OPT_WORKER_CONTEXT_FD:
+          srv->context_args->ctx_fd = atoi(optarg);
+          break;
++      case OPT_WORKER_SPARE_FD:
++         srv->context_args->spare_fd = atoi(optarg);
++         break;
+       default:
+          render_log("unknown option specified");
+          return false;
+@@ -174,6 +194,15 @@ render_server_parse_options(struct render_server *srv, int argc, char **argv)
+       return false;
+    }
+ 
++   if (srv->context_args->spare_fd > 0) {
++      if (srv->client_fd >= 0 || srv->context_args->ctx_fd >= 0 ||
++          !render_socket_is_valid(srv->context_args->spare_fd)) {
++         render_log("spare fd is invalid");
++         return false;
++      }
++      return true;
++   }
++
+    if (srv->client_fd < 0 && srv->context_args->ctx_fd < 0) {
+       render_log("no socket fd specified");
+       return false;
+@@ -222,7 +251,7 @@ render_server_init(struct render_server *srv,
+    if (!render_server_parse_options(srv, argc, argv))
+       return false;
+ 
+-   if (srv->context_args->ctx_fd >= 0) {
++   if (srv->context_args->ctx_fd >= 0 || srv->context_args->spare_fd > 0) {
+       assert(srv->client_fd < 0);
+       srv->context_args->valid = true;
+       srv->state = RENDER_SERVER_STATE_SUBPROCESS;
+diff --git a/server/render_worker.c b/server/render_worker.c
+index 58b116c..ad62c4a 100644
+--- a/server/render_worker.c
++++ b/server/render_worker.c
+@@ -47,8 +47,17 @@ struct render_worker_jail {
+ 
+    struct list_head workers;
+    int worker_count;
++
++   /* spare workers are for contexts with exactly these flags */
++   int spare_count;
++   uint32_t spare_flags;
++   int spare_failures;
+ };
+ 
++/* Opening one program in the guest creates up to about this many contexts. */
++#define RENDER_WORKER_MAX_SPARE_COUNT 6
++#define RENDER_WORKER_MAX_SPARE_FAILURES 3
++
+ struct render_worker {
+ #ifdef ENABLE_RENDER_SERVER_WORKER_THREAD
+    thrd_t thread;
+@@ -58,6 +67,9 @@ struct render_worker {
+    bool destroyed;
+    bool reaped;
+ 
++   /* the client's end of the socket a spare worker waits on, or 0 */
++   int spare_fd;
++
+    struct list_head head;
+ 
+    char thread_data[];
+@@ -255,6 +267,10 @@ render_worker_jail_remove_worker(struct render_worker_jail *jail,
+ {
+    list_del(&worker->head);
+    jail->worker_count--;
++   if (worker->spare_fd > 0) {
++      close(worker->spare_fd);
++      jail->spare_count--;
++   }
+ 
+    free(worker);
+ }
+@@ -359,6 +375,11 @@ render_worker_jail_wait_workers(struct render_worker_jail *jail)
+ void
+ render_worker_jail_destroy(struct render_worker_jail *jail)
+ {
++   list_for_each_entry_safe (struct render_worker, worker, &jail->workers, head) {
++      if (worker->spare_fd > 0)
++         render_worker_destroy(jail, worker);
++   }
++
+    render_worker_jail_wait_workers(jail);
+ 
+ #if defined(ENABLE_RENDER_SERVER_WORKER_MINIJAIL)
+@@ -437,6 +458,11 @@ render_worker_jail_reap_workers(struct render_worker_jail *jail)
+          break;
+ 
+       assert(worker->reaped);
++      if (worker->spare_fd > 0 && !worker->destroyed) {
++         /* it died before it was needed; do not keep trying forever */
++         jail->spare_failures++;
++         worker->destroyed = true;
++      }
+       if (worker->destroyed)
+          render_worker_jail_remove_worker(jail, worker);
+    } while (true);
+@@ -457,6 +483,7 @@ render_worker_jail_detach_workers(struct render_worker_jail *jail)
+ #include <crt_externs.h>
+ #include <mach/machine.h>
+ #include <spawn.h>
++#include <sys/socket.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -470,7 +497,8 @@ render_worker_jail_detach_workers(struct render_worker_jail *jail)
+  * image without an intermediate forked state.
+  *
+  * POSIX_SPAWN_CLOEXEC_DEFAULT closes all fds by default in the child;
+- * only ctx_fd is explicitly inherited via addinherit_np.
++ * only ctx_fd (or spare_fd, for a spare worker) is explicitly inherited via
++ * addinherit_np.
+  */
+ 
+ static pid_t
+@@ -480,10 +508,13 @@ render_worker_spawn(const struct render_context_args *ctx_args)
+    char *const server_path = getenv("RENDER_SERVER_EXEC_PATH");
+    const char *exec_path = server_path ? server_path : RENDER_SERVER_EXEC_PATH;
+ 
++   const bool spare = ctx_args->spare_fd > 0;
++   const int inherited_fd = spare ? ctx_args->spare_fd : ctx_args->ctx_fd;
++
+    char fd_str[16];
+    char id_str[16];
+    char flags_str[16];
+-   snprintf(fd_str, sizeof(fd_str), "%d", ctx_args->ctx_fd);
++   snprintf(fd_str, sizeof(fd_str), "%d", inherited_fd);
+    snprintf(id_str, sizeof(id_str), "%u", ctx_args->ctx_id);
+    snprintf(flags_str, sizeof(flags_str), "%u", ctx_args->init_flags);
+ 
+@@ -499,6 +530,14 @@ render_worker_spawn(const struct render_context_args *ctx_args)
+       (char *)ctx_args->ctx_name,
+       NULL,
+    };
++   char *const spare_argv[] = {
++      (char *)exec_path,
++      "--worker-spare-fd",
++      fd_str,
++      "--worker-context-init-flags",
++      flags_str,
++      NULL,
++   };
+ 
+    posix_spawnattr_t attr;
+    if (posix_spawnattr_init(&attr) != 0)
+@@ -532,10 +571,11 @@ render_worker_spawn(const struct render_context_args *ctx_args)
+    posix_spawn_file_actions_addinherit_np(&file_actions, STDIN_FILENO);
+    posix_spawn_file_actions_addinherit_np(&file_actions, STDOUT_FILENO);
+    posix_spawn_file_actions_addinherit_np(&file_actions, STDERR_FILENO);
+-   posix_spawn_file_actions_addinherit_np(&file_actions, ctx_args->ctx_fd);
++   posix_spawn_file_actions_addinherit_np(&file_actions, inherited_fd);
+ 
+    pid_t pid;
+-   int ret = posix_spawn(&pid, exec_path, &file_actions, &attr, argv, *_NSGetEnviron());
++   int ret = posix_spawn(&pid, exec_path, &file_actions, &attr,
++                         spare ? spare_argv : argv, *_NSGetEnviron());
+ 
+    posix_spawn_file_actions_destroy(&file_actions);
+    posix_spawnattr_destroy(&attr);
+@@ -548,6 +588,100 @@ render_worker_spawn(const struct render_context_args *ctx_args)
+    return pid;
+ }
+ 
++/* The worker has had its end of the socket since it was spawned.  Sending it a
++ * new one here would not be safe: see render_client_hold_fd.
++ */
++struct render_worker *
++render_worker_jail_use_spare(struct render_worker_jail *jail,
++                             const struct render_context_args *ctx_args,
++                             int *out_remote_fd)
++{
++   /* oldest first: it is the most likely to be ready */
++   list_for_each_entry_safe_rev (struct render_worker, worker, &jail->workers, head) {
++      if (worker->spare_fd <= 0 || worker->reaped || worker->destroyed)
++         continue;
++      if (ctx_args->init_flags != jail->spare_flags)
++         break;
++
++      struct render_socket socket;
++      render_socket_init(&socket, worker->spare_fd);
++      if (!render_socket_send_reply(&socket, ctx_args, sizeof(*ctx_args))) {
++         render_worker_destroy(jail, worker);
++         continue;
++      }
++
++      *out_remote_fd = worker->spare_fd;
++      worker->spare_fd = 0;
++      jail->spare_count--;
++      return worker;
++   }
++
++   return NULL;
++}
++
++bool
++render_worker_jail_wants_spare(const struct render_worker_jail *jail)
++{
++   return jail->spare_flags && jail->spare_count < RENDER_WORKER_MAX_SPARE_COUNT &&
++          jail->spare_failures < RENDER_WORKER_MAX_SPARE_FAILURES &&
++          jail->worker_count < jail->max_worker_count / 2;
++}
++
++void
++render_worker_jail_add_spare(struct render_worker_jail *jail)
++{
++   int socket_fds[2];
++   struct render_worker *worker = calloc(1, sizeof(*worker));
++   if (!worker || !render_socket_pair(socket_fds)) {
++      free(worker);
++      jail->spare_failures++;
++      return;
++   }
++
++   /* a spare that has died must not take the server down with SIGPIPE */
++   const int on = 1;
++   setsockopt(socket_fds[0], SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
++
++   const struct render_context_args args = {
++      .init_flags = jail->spare_flags,
++      .ctx_fd = -1,
++      .spare_fd = socket_fds[1],
++   };
++   worker->pid = render_worker_spawn(&args);
++   close(socket_fds[1]);
++   if (worker->pid < 0) {
++      close(socket_fds[0]);
++      free(worker);
++      jail->spare_failures++;
++      return;
++   }
++
++   worker->spare_fd = socket_fds[0];
++   jail->spare_count++;
++   render_worker_jail_add_worker(jail, worker);
++}
++
++#else
++
++struct render_worker *
++render_worker_jail_use_spare(UNUSED struct render_worker_jail *jail,
++                             UNUSED const struct render_context_args *ctx_args,
++                             UNUSED int *out_remote_fd)
++{
++   return NULL;
++}
++
++bool
++render_worker_jail_wants_spare(UNUSED const struct render_worker_jail *jail)
++{
++   return false;
++}
++
++void
++render_worker_jail_add_spare(UNUSED struct render_worker_jail *jail)
++{
++}
++
+ #endif /* ENABLE_RENDER_SERVER_WORKER_PROCESS && __APPLE__ */
+ 
+ struct render_worker *
+@@ -561,6 +695,11 @@ render_worker_create(struct render_worker_jail *jail,
+       return NULL;
+    }
+ 
++#if defined(ENABLE_RENDER_SERVER_WORKER_PROCESS) && defined(__APPLE__)
++   /* from now on, keep workers for such contexts ready */
++   jail->spare_flags = ((const struct render_context_args *)thread_data)->init_flags;
++#endif
++
+    struct render_worker *worker = calloc(1, sizeof(*worker) + thread_data_size);
+    if (!worker)
+       return NULL;
+diff --git a/server/render_worker.h b/server/render_worker.h
+index c18938b..73f6984 100644
+--- a/server/render_worker.h
++++ b/server/render_worker.h
+@@ -35,6 +35,26 @@ render_worker_jail_reap_workers(struct render_worker_jail *jail);
+ void
+ render_worker_jail_detach_workers(struct render_worker_jail *jail);
+ 
++struct render_context_args;
++
++/* Spare workers are started ahead of time, because the client blocks while a
++ * worker loads its backend.  All of this is a no-op where workers are not
++ * spawned.
++ *
++ * render_worker_jail_use_spare hands a context to a spare worker and returns
++ * the client's end of the socket it is served on, or NULL if there is none.
++ */
++struct render_worker *
++render_worker_jail_use_spare(struct render_worker_jail *jail,
++                             const struct render_context_args *ctx_args,
++                             int *out_remote_fd);
++
++bool
++render_worker_jail_wants_spare(const struct render_worker_jail *jail);
++
++void
++render_worker_jail_add_spare(struct render_worker_jail *jail);
++
+ struct render_worker *
+ render_worker_create(struct render_worker_jail *jail,
+                      int (*thread_func)(void *thread_data),

@@ -21,6 +21,13 @@ struct HomeView: View {
                     Card(title: "Windows file") { WindowsFilePicker(path: $vm.isoPath) }
                 }
                 guidance
+                if phase == .running && runner.isMacLowOnMemory {
+                    Card(title: "Your Mac is low on memory") {
+                        Text("Windows can stop for a moment whenever your Mac has to make room. Quit apps you aren\u{2019}t using"
+                             + (vm.memoryGB > 8 ? ", or shut Windows down and choose Balanced below: 8 GB is plenty for everyday use." : "."))
+                            .foregroundStyle(Theme.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
                 settings
                 DisclosureGroup(isExpanded: $advanced) {
                     AdvancedView(vm: $vm).padding(.top, 10)
@@ -89,6 +96,7 @@ struct HomeView: View {
         switch phase {
         case .starting: return "Starting\u{2026}"
         case .running: return "On. Windows is open in its own window"
+        case .stopping where runner.isRestarting(vm) && !runner.isSlowToStop(vm): return "Restarting\u{2026}"
         case .stopping: return runner.isSlowToStop(vm) ? "Still shutting down. Windows may be waiting for you" : "Shutting down\u{2026}"
         case .off:
             if needsFile { return "Add a Windows file to begin" }
@@ -131,12 +139,13 @@ struct HomeView: View {
                 step(2, "No product key? Choose \u{201c}I don\u{2019}t have a product key\u{201d}. You can add one later.")
                 step(3, "Windows restarts a few times and installs its own drivers. Just leave it running.")
             }
-        } else if vm.diskUsed > 10_000_000_000 && runner.isMissingTools(vm) {
+        } else if vm.diskUsed > 10_000_000_000 && (runner.isMissingTools(vm) || runner.hasOldTools(vm)) {
             Card(title: "Update MoltenVM Tools in Windows") {
                 step(1, "In Windows, open File Explorer and click the drive called MOLTENVM.")
                 step(2, "Double-click \u{201c}Install MoltenVM Tools\u{201d} and choose Yes.")
                 step(3, "Restart Windows. This message goes away by itself.")
-                Text("This adds copy and paste with your Mac, smooth graphics and comfortable text size.").foregroundStyle(Theme.secondary)
+                Text(runner.hasOldTools(vm) ? "This fixes a second mouse pointer that sometimes stayed behind in Windows."
+                     : "This adds an instant mouse pointer, copy and paste with your Mac, smooth graphics and comfortable text size.").foregroundStyle(Theme.secondary)
             }
         }
     }
@@ -173,6 +182,7 @@ struct HomeView: View {
                     SwitchRow(title: "Internet", detail: "Windows shares your Mac\u{2019}s connection", icon: "wifi", isOn: $vm.internet)
                     SwitchRow(title: "Sound", detail: "Play Windows audio through your Mac", icon: "speaker.wave.2.fill", isOn: $vm.sound)
                     SwitchRow(title: "Share clipboard", detail: "Copy text or a picture on one side and paste it on the other", icon: "doc.on.clipboard", isOn: $vm.clipboard)
+                    SwitchRow(title: "Instant pointer", detail: "Your Mac draws the mouse pointer, so it never trails behind your hand", icon: "cursorarrow.motionlines", isOn: $vm.macPointer)
                     SwitchRow(title: "3D graphics", detail: "Uses your Mac\u{2019}s graphics chip for a smooth desktop and DirectX 11 apps", icon: "cube.transparent", isOn: $vm.gpu3D)
                     SwitchRow(title: "Sharper text", detail: "Uses your Mac\u{2019}s full screen detail", icon: "textformat.size", isOn: $vm.sharpText)
                     SwitchRow(title: "Open in full screen", detail: "Or press the green button on the Windows window any time", icon: "arrow.up.left.and.arrow.down.right", isOn: $vm.startFullScreen)

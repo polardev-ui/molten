@@ -1,3 +1,107 @@
+--- a/accel/hvf/hvf-accel-ops.c
++++ b/accel/hvf/hvf-accel-ops.c
+@@ -48,6 +48,9 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include <pthread/qos.h>
++#include <sys/event.h>
++#include <sys/select.h>
+ #ifdef HOST_X86_64
+ #include <mach/mach.h>
+ #include <mach/mach_vm.h>
+@@ -552,6 +555,9 @@
+     assert_hvf_ok(ret);
+ 
+     hvf_arch_vcpu_destroy(cpu);
++    if (cpu->accel->wait_kq >= 0) {
++        close(cpu->accel->wait_kq);
++    }
+     g_free(cpu->accel);
+     cpu->accel = NULL;
+ }
+@@ -572,6 +578,12 @@
+     pthread_sigmask(SIG_BLOCK, NULL, &cpu->accel->unblock_ipi_mask);
+     sigdelset(&cpu->accel->unblock_ipi_mask, SIG_IPI);
+ 
++    cpu->accel->wait_kq = kqueue();
++    if (cpu->accel->wait_kq >= FD_SETSIZE) {
++        close(cpu->accel->wait_kq);
++        cpu->accel->wait_kq = -1;
++    }
++
+ #ifdef __aarch64__
+     r = hv_vcpu_create(&cpu->accel->fd,
+                        (hv_vcpu_exit_t **)&cpu->accel->exit, NULL);
+@@ -597,6 +609,13 @@
+     int r;
+ 
+     assert(hvf_enabled());
++
++    /*
++     * New threads start at the default QoS, level with every other app on the
++     * Mac.  Stay below the main loop and the window (user-interactive), which
++     * the guest waits for.
++     */
++    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+ 
+     rcu_register_thread();
+ 
+--- a/hw/display/virtio-gpu.c
++++ b/hw/display/virtio-gpu.c
+@@ -1042,9 +1042,30 @@
+     qemu_bh_schedule(g->cursor_bh);
+ }
+ 
++/*
++ * Everything in the guest that needs a device waits while a command is being
++ * processed, so say which ones take long.
++ */
++#define VIRTIO_GPU_SLOW_NS (40 * SCALE_MS)
++
++static void virtio_gpu_note_slow(uint32_t type, uint32_t ctx_id, int64_t took)
++{
++    static int said;
++
++    if (took > VIRTIO_GPU_SLOW_NS && said < 500) {
++        g_autoptr(GDateTime) now = g_date_time_new_now_local();
++        g_autofree char *at = g_date_time_format(now, "%H:%M:%S");
++
++        said++;
++        fprintf(stderr, "%s virtio-gpu: command 0x%x of context %u took %d ms\n",
++                at, type, ctx_id, (int)(took / SCALE_MS));
++    }
++}
++
+ void virtio_gpu_process_cmdq(VirtIOGPU *g)
+ {
+     struct virtio_gpu_ctrl_command *cmd;
++    int64_t start;
+     VirtIOGPUClass *vgc = VIRTIO_GPU_GET_CLASS(g);
+ 
+     if (g->processing_cmdq) {
+@@ -1059,7 +1080,10 @@
+         }
+ 
+         /* process command */
++        start = get_clock();
+         vgc->process_cmd(g, cmd);
++        virtio_gpu_note_slow(cmd->cmd_hdr.type, cmd->cmd_hdr.ctx_id,
++                             get_clock() - start);
+ 
+         /*
+          * A deferred command is owned by whoever deferred it, which responds
+--- a/include/system/hvf_int.h
++++ b/include/system/hvf_int.h
+@@ -83,6 +83,8 @@
+     void *exit;
+     bool vtimer_masked;
+     sigset_t unblock_ipi_mask;
++    int wait_kq;                /* timer for sleeping in WFI */
++    uint64_t wait_poll;         /* how long to poll before that, mach time */
+     bool guest_debug_enabled;
+     bool dirty;
+ };
 --- a/include/ui/console.h
 +++ b/include/ui/console.h
 @@ -332,6 +332,7 @@
@@ -19,14 +123,277 @@
                     required: get_option('cocoa'))
  
  vmnet = dependency('appleframeworks', modules: 'vmnet', required: get_option('vmnet'))
+--- a/system/cpus.c
++++ b/system/cpus.c
+@@ -39,6 +39,7 @@
+ #include "qemu/plugin.h"
+ #include "system/cpus.h"
+ #include "qemu/guest-random.h"
++#include "qemu/processor.h"
+ #include "hw/nmi.h"
+ #include "system/replay.h"
+ #include "system/runstate.h"
+@@ -545,7 +546,42 @@
+     abort();
+ }
+ 
++#ifdef CONFIG_DARWIN
++#define BQL_SPIN_NS 20000
++
+ /*
++ * The BQL is mostly held for a microsecond or two, but macOS puts a thread
++ * that finds a mutex taken to sleep at once, and waking it up again takes ten
++ * times as long.  With several busy vCPUs they spend more time on that than
++ * on what they need the lock for.  So try a little longer first.
++ */
++static bool bql_lock_spin(void)
++{
++    uint64_t end;
++    int pause = 4, i;
++
++    if (!qemu_mutex_trylock__raw(&bql)) {
++        return true;
++    }
++    end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + BQL_SPIN_NS;
++    do {
++        for (i = 0; i < pause; i++) {
++#ifdef __aarch64__
++            __asm__ volatile("isb");
++#else
++            cpu_relax();
++#endif
++        }
++        if (!qemu_mutex_trylock__raw(&bql)) {
++            return true;
++        }
++        pause = MIN(pause * 2, 32);
++    } while (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < end);
++    return false;
++}
++#endif
++
++/*
+  * The BQL is taken from so many places that it is worth profiling the
+  * callers directly, instead of funneling them all through a single function.
+  */
+@@ -554,6 +590,12 @@
+     QemuMutexLockFunc bql_lock_fn = qatomic_read(&bql_mutex_lock_func);
+ 
+     g_assert(!bql_locked());
++#ifdef CONFIG_DARWIN
++    if (bql_lock_fn == qemu_mutex_lock_impl && bql_lock_spin()) {
++        set_bql_locked(true);
++        return;
++    }
++#endif
+     bql_lock_fn(&bql, file, line);
+     set_bql_locked(true);
+ }
 --- a/target/arm/hvf/hvf.c
 +++ b/target/arm/hvf/hvf.c
-@@ -2160,8 +2160,87 @@
-     r = hv_vcpu_set_reg(cpu->accel->fd, HV_REG_PC, pc + 4);
-     assert_hvf_ok(r);
-     return true;
+@@ -24,6 +24,8 @@
+ #include "cpregs.h"
+ 
+ #include <mach/mach_time.h>
++#include <sys/event.h>
++#include <sys/select.h>
+ #include <sys/sysctl.h>
+ 
+ #include "exec/address-spaces.h"
+@@ -1956,19 +1958,98 @@
+     return hvf_vtimer_val_raw();
+ }
+ 
+-static void hvf_wait_for_ipi(CPUState *cpu, struct timespec *ts)
++/*
++ * How a vCPU waits in WFI.
++ *
++ * macOS pads an ordinary sleep by up to a quarter of its length to save
++ * power, whatever the thread's QoS: a guest that waits 8.3 ms for its next
++ * 120 Hz vsync got it 2 ms late.  A kqueue timer marked NOTE_CRITICAL is
++ * exempt, so the sleep is on one of those.
++ *
++ * Waking a sleeping thread still costs some ten microseconds, which adds up
++ * when guest threads hand work to each other.  As KVM does with halt_poll_ns,
++ * poll for a moment first when recent waits turned out to be short.  The poll
++ * runs without the BQL: the device and display code need that lock.
++ */
++#define HVF_POLL_START_NS       (10 * 1000)
++#define HVF_POLL_MAX_NS         (80 * 1000)
++/* The timer is set this much early and the rest is polled. */
++#define HVF_WAKE_EARLY_NS       (20 * 1000)
++
++static uint64_t hvf_ns_to_mach(uint64_t ns)
+ {
++    static mach_timebase_info_data_t tb;
++
++    if (!tb.denom) {
++        mach_timebase_info(&tb);
++    }
++    return ns * tb.denom / tb.numer;
 +}
 +
++/* True if the wait is over: the vCPU was kicked, or the deadline is here. */
++static bool hvf_poll_until(CPUState *cpu, uint64_t end)
++{
++    while (!qatomic_read(&cpu->thread_kicked)) {
++        if (mach_absolute_time() >= end) {
++            return false;
++        }
++        __builtin_arm_yield();
++    }
++    return true;
++}
++
++static void hvf_sleep_until(CPUState *cpu, uint64_t deadline)
++{
++    int kq = cpu->accel->wait_kq;
+     /*
+      * Cap open-ended waits so that a lost kick degrades to a short delay
+      * instead of an unbounded sleep (defense in depth on top of the
+      * unconditional signal in hvf_kick_vcpu_thread()).
+      */
+     struct timespec bounded = { .tv_sec = 0, .tv_nsec = 10 * SCALE_MS };
++    struct timespec now = { 0 };
++    struct kevent64_s ev;
++    fd_set fds;
++    int ret;
+ 
+     /*
+-     * Use pselect to sleep so that other threads can IPI us while we're
+-     * sleeping.
++     * A kick that arrived while polling has left its signal pending, which
++     * ends the next pselect() at once: go back to sleep after that one.
+      */
++    if (deadline == UINT64_MAX || kq < 0) {
++        do {
++            ret = pselect(0, 0, 0, 0, &bounded, &cpu->accel->unblock_ipi_mask);
++        } while (ret < 0 && errno == EINTR &&
++                 !qatomic_read(&cpu->thread_kicked));
++        return;
++    }
++
++    /* Adding it again moves a timer that an earlier kick left behind. */
++    EV_SET64(&ev, 1, EVFILT_TIMER, EV_ADD | EV_ONESHOT,
++             NOTE_MACHTIME | NOTE_ABSOLUTE | NOTE_CRITICAL, deadline, 0, 0, 0);
++    if (kevent64(kq, &ev, 1, NULL, 0, 0, NULL) < 0) {
++        return;
++    }
++    /* pselect so that other threads can IPI us while we're sleeping. */
++    do {
++        FD_ZERO(&fds);
++        FD_SET(kq, &fds);
++        ret = pselect(kq + 1, &fds, NULL, NULL, NULL,
++                      &cpu->accel->unblock_ipi_mask);
++    } while (ret < 0 && errno == EINTR && !qatomic_read(&cpu->thread_kicked));
++    if (ret > 0) {
++        kevent64(kq, NULL, 0, &ev, 1, 0, &now);
++    }
++}
++
++/* deadline: mach_absolute_time() of the guest's timer, or UINT64_MAX */
++static void hvf_wait_for_ipi(CPUState *cpu, uint64_t deadline)
++{
++    AccelCPUState *accel = cpu->accel;
++    uint64_t early = hvf_ns_to_mach(HVF_WAKE_EARLY_NS);
++    uint64_t poll_max = hvf_ns_to_mach(HVF_POLL_MAX_NS);
++    uint64_t start, end;
++
+     qatomic_set_mb(&cpu->thread_kicked, false);
+     /*
+      * A kick sent before thread_kicked was cleared may have been deduped;
+@@ -1979,21 +2060,39 @@
+         return;
+     }
+     bql_unlock();
+-    pselect(0, 0, 0, 0, ts ? ts : &bounded, &cpu->accel->unblock_ipi_mask);
++
++    start = mach_absolute_time();
++    end = MIN(deadline, start + accel->wait_poll);
++    if (!hvf_poll_until(cpu, end) && end != deadline) {
++        if (deadline == UINT64_MAX || deadline - end > early) {
++            hvf_sleep_until(cpu, deadline == UINT64_MAX ?
++                                 deadline : deadline - early);
++        }
++        if (deadline != UINT64_MAX) {
++            hvf_poll_until(cpu, MIN(deadline,
++                                    mach_absolute_time() + 2 * early));
++        }
++    }
++
++    if (!qatomic_read(&cpu->thread_kicked)) {
++        /* The timer ended this wait; polling would not have helped. */
++        accel->wait_poll = 0;
++    } else if (mach_absolute_time() - start <= poll_max) {
++        accel->wait_poll = MIN(MAX(accel->wait_poll * 2,
++                                   hvf_ns_to_mach(HVF_POLL_START_NS)),
++                               poll_max);
++    } else {
++        accel->wait_poll /= 2;
++    }
+     bql_lock();
+ }
+ 
+ static void hvf_wfi(CPUState *cpu)
+ {
+-    ARMCPU *arm_cpu = ARM_CPU(cpu);
+-    struct timespec ts;
+     hv_return_t r;
+     uint64_t ctl;
+     uint64_t cval;
+     int64_t ticks_to_sleep;
+-    uint64_t seconds;
+-    uint64_t nanos;
+-    uint32_t cntfrq;
+ 
+     if (cpu->interrupt_request & (CPU_INTERRUPT_HARD | CPU_INTERRUPT_FIQ)) {
+         /* Interrupt pending, no need to wait */
+@@ -2005,7 +2104,7 @@
+ 
+     if (!(ctl & 1) || (ctl & 2)) {
+         /* Timer disabled or masked, just wait for an IPI. */
+-        hvf_wait_for_ipi(cpu, NULL);
++        hvf_wait_for_ipi(cpu, UINT64_MAX);
+         return;
+     }
+ 
+@@ -2013,26 +2112,17 @@
+     assert_hvf_ok(r);
+ 
+     ticks_to_sleep = cval - hvf_vtimer_val();
+-    if (ticks_to_sleep < 0) {
++    if (ticks_to_sleep <= 0) {
+         return;
+     }
+-
+-    cntfrq = gt_cntfrq_period_ns(arm_cpu);
+-    seconds = muldiv64(ticks_to_sleep, cntfrq, NANOSECONDS_PER_SECOND);
+-    ticks_to_sleep -= muldiv64(seconds, NANOSECONDS_PER_SECOND, cntfrq);
+-    nanos = ticks_to_sleep * cntfrq;
+-
+-    /*
+-     * Don't sleep for less than the time a context switch would take,
+-     * so that we can satisfy fast timer requests on the same CPU.
+-     * Measurements on M1 show the sweet spot to be ~2ms.
+-     */
+-    if (!seconds && nanos < (2 * SCALE_MS)) {
++    if (ticks_to_sleep > INT64_MAX / 2) {
++        /* "Never", as some guests write it */
++        hvf_wait_for_ipi(cpu, UINT64_MAX);
+         return;
+     }
+ 
+-    ts = (struct timespec) { seconds, nanos };
+-    hvf_wait_for_ipi(cpu, &ts);
++    /* The counter runs in mach_absolute_time() units, see above. */
++    hvf_wait_for_ipi(cpu, mach_absolute_time() + ticks_to_sleep);
+ }
+ 
+ static void hvf_sync_vtimer(CPUState *cpu)
+@@ -2162,6 +2252,85 @@
+     return true;
+ }
+ 
 +static bool hvf_perf_log_enabled(void)
 +{
 +    static int enabled = -1;
@@ -42,8 +409,8 @@
 +    uint64_t ua = *(const uint64_t *)a;
 +    uint64_t ub = *(const uint64_t *)b;
 +    return (ua > ub) - (ua < ub);
- }
- 
++}
++
 +static void hvf_perf_record(int cpu_index, uint64_t run_ns, uint64_t bql_ns)
 +{
 +    enum { HVF_PERF_MAX_SAMPLES = 8192 };
@@ -109,7 +476,7 @@
  int hvf_vcpu_exec(CPUState *cpu)
  {
      ARMCPU *arm_cpu = ARM_CPU(cpu);
-@@ -2170,6 +2249,9 @@
+@@ -2170,6 +2339,9 @@
      hv_vcpu_exit_t *hvf_exit = cpu->accel->exit;
      hv_return_t r;
      bool advance_pc = false;
@@ -119,7 +486,7 @@
  
      if (!(cpu->singlestep_enabled & SSTEP_NOIRQ) &&
          hvf_inject_interrupts(cpu)) {
-@@ -2186,7 +2268,13 @@
+@@ -2186,7 +2358,13 @@
      uint32_t ec;
      bql_unlock();
  run_again:
@@ -133,7 +500,7 @@
  
      /* handle VMEXIT */
      exit_reason = hvf_exit->reason;
-@@ -2202,14 +2290,25 @@
+@@ -2202,14 +2380,25 @@
           */
          if (!qatomic_read(&cpu->interrupt_request) &&
              !qatomic_read(&cpu->exit_request) && !cpu->halted) {
@@ -878,10 +1245,10 @@
 +#endif /* QEMU_UI_COCOA_IOSURFACE_H */
 --- /dev/null
 +++ b/ui/cocoa-moltenvm.h
-@@ -0,0 +1,25 @@
+@@ -0,0 +1,42 @@
 +/*
-+ * MoltenVM additions to the Cocoa display: preview thumbnails and the
-+ * clipboard shared with the guest.
++ * MoltenVM additions to the Cocoa display: preview thumbnails, and the
++ * clipboard and the pointer shared with the guest.
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later
 + */
@@ -900,16 +1267,33 @@
 +/* Takes ownership of @pixels (malloc, 32-bit xRGB little endian); any thread. */
 +void moltenvm_preview_write(void *pixels, int width, int height, size_t stride);
 +
-+/* Shares the clipboard over the Unix socket in QEMU_COCOA_CLIPBOARD, if set. */
-+void moltenvm_clipboard_start(NSWindow *window);
++/* What the guest says about its pointer. */
++typedef struct MoltenVMPointer {
++    bool ours;                  /* the guest hides its own: we show it */
++    bool visible;
++    int hot_x, hot_y, width, height;
++    const uint32_t *pixels;     /* ARGB, or NULL if the picture is the same */
++} MoltenVMPointer;
++
++/*
++ * Talks to MoltenVM Tools in the guest over the Unix socket in
++ * QEMU_COCOA_TOOLS, if set.  QEMU_COCOA_CLIPBOARD=0 and QEMU_COCOA_POINTER=0
++ * turn off sharing of either.  The version of the tools, once heard, is
++ * written to the file in QEMU_COCOA_TOOLS_VERSION.
++ *
++ * wanted: whether the window can show the guest's pointer; any thread.
++ * changed: the guest's pointer changed; main thread.
++ */
++void moltenvm_tools_start(NSWindow *window, bool (*wanted)(void),
++                          void (*changed)(const MoltenVMPointer *pointer));
 +
 +#endif
 --- /dev/null
 +++ b/ui/cocoa-moltenvm.m
-@@ -0,0 +1,391 @@
+@@ -0,0 +1,526 @@
 +/*
-+ * MoltenVM additions to the Cocoa display: preview thumbnails and the
-+ * clipboard shared with the guest.
++ * MoltenVM additions to the Cocoa display: preview thumbnails, and the
++ * clipboard and the pointer shared with the guest.
 + *
 + * Nothing here takes the BQL or touches QEMU state, so none of it can stall
 + * the guest.
@@ -1019,21 +1403,42 @@
 +    });
 +}
 +
-+/* ---- Clipboard ---------------------------------------------------------- */
++/* ---- Clipboard and pointer ---------------------------------------------- */
 +
 +/*
 + * Frames in both directions: magic, type, payload length (little-endian
 + * uint32), payload.  The guest repeats HELLO every few seconds, so a guest
 + * that went away is noticed without any disconnect event.
++ *
++ * Each HELLO is answered with POINTER_WANTED if the window can show the
++ * guest's pointer; it says whether we still have the picture.  From then on
++ * the guest hides its own and sends POINTER, at least every few seconds; when
++ * either side falls silent, both go back.  The guest goes first, so that a
++ * busy one never ends up with no pointer at all.
 + */
 +#define CLIP_MAGIC 0x434d564du /* "MVMC" */
-+enum { CLIP_HELLO = 0, CLIP_TEXT = 1, CLIP_PNG = 2 };
++enum { CLIP_HELLO = 0, CLIP_TEXT = 1, CLIP_PNG = 2, CLIP_POINTER = 3,
++       CLIP_POINTER_WANTED = 4, CLIP_NOTE = 5 };
++#define CLIP_MAX_NOTES 1000
 +#define CLIP_MAX (64u << 20)
 +#define CLIP_HELLO_TIMEOUT_NS (15 * NSEC_PER_SEC)
++#define CLIP_POINTER_TIMEOUT_NS (30 * NSEC_PER_SEC)
++
++typedef struct ClipPointer {
++    uint32_t flags;             /* 1: the guest hides its own, 2: visible */
++    uint32_t hot_x, hot_y, width, height;
++} ClipPointer;
 +
 +typedef struct ClipHeader {
 +    uint32_t magic, type, length;
 +} ClipHeader;
++
++static bool clip_enabled(const char *name)
++{
++    const char *value = getenv(name);
++
++    return !value || strcmp(value, "0") != 0;
++}
 +
 +/* Tests share a private pasteboard instead of the user's. */
 +static NSPasteboard *clip_pasteboard(void)
@@ -1044,20 +1449,30 @@
 +                  [NSPasteboard generalPasteboard];
 +}
 +
-+@interface MoltenVMClipboard : NSObject
-+- (id)initWithPath:(NSString *)path window:(NSWindow *)window;
++@interface MoltenVMToolsLink : NSObject
++- (id)initWithPath:(NSString *)path window:(NSWindow *)window
++            wanted:(bool (*)(void))wanted
++           changed:(void (*)(const MoltenVMPointer *))changed;
 +@end
 +
-+@implementation MoltenVMClipboard {
++@implementation MoltenVMToolsLink {
 +    NSString *_path;
 +    NSWindow *_window;
 +    dispatch_queue_t _writer;
 +    int _fd;                    /* _writer queue */
 +    uint64_t _lastHello;        /* atomic */
 +    NSInteger _changeCount;     /* main thread */
++    bool _clipboard, _pointer;  /* what to share */
++    bool (*_pointerWanted)(void);
++    void (*_pointerChanged)(const MoltenVMPointer *);
++    uint64_t _lastPointer;      /* main thread; 0: not showing the guest's */
++    uint32_t _version;          /* reader thread */
++    unsigned _notes;            /* reader thread */
 +}
 +
 +- (id)initWithPath:(NSString *)path window:(NSWindow *)window
++            wanted:(bool (*)(void))wanted
++           changed:(void (*)(const MoltenVMPointer *))changed
 +{
 +    self = [super init];
 +    if (self) {
@@ -1066,12 +1481,16 @@
 +        _writer = dispatch_queue_create("org.moltenvm.clipboard", DISPATCH_QUEUE_SERIAL);
 +        _fd = -1;
 +        _changeCount = -1;
++        _clipboard = clip_enabled("QEMU_COCOA_CLIPBOARD");
++        _pointer = clip_enabled("QEMU_COCOA_POINTER");
++        _pointerWanted = wanted;
++        _pointerChanged = changed;
 +
 +        NSThread *t = [[NSThread alloc] initWithTarget:self
 +                                              selector:@selector(readLoop)
 +                                                object:nil];
 +        t.name = @"clipboard";
-+        t.qualityOfService = NSQualityOfServiceUtility;
++        t.qualityOfService = NSQualityOfServiceUserInteractive;
 +        [t start];
 +        [t release];
 +
@@ -1080,7 +1499,7 @@
 +                                                     name:NSWindowDidBecomeKeyNotification
 +                                                   object:window];
 +        NSTimer *timer = [NSTimer timerWithTimeInterval:0.5 target:self
-+                                               selector:@selector(share)
++                                               selector:@selector(tick)
 +                                               userInfo:nil repeats:YES];
 +        timer.tolerance = 0.2;
 +        [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
@@ -1094,6 +1513,60 @@
 +    return last && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - last < CLIP_HELLO_TIMEOUT_NS;
 +}
 +
++- (void)tick
++{
++    if (_lastPointer && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - _lastPointer >
++                        CLIP_POINTER_TIMEOUT_NS) {
++        [self showPointer:[NSMutableData dataWithLength:sizeof(ClipPointer)]];
++    }
++    [self share];
++}
++
++/* Main thread */
++- (void)showPointer:(NSData *)payload
++{
++    MoltenVMPointer p = { 0 };
++    ClipPointer h;
++
++    if ([payload length] < sizeof(h)) {
++        return;
++    }
++    memcpy(&h, [payload bytes], sizeof(h));
++    p.ours = h.flags & 1;
++    p.visible = p.ours && (h.flags & 2);
++    if (p.ours && h.width && h.height && h.width <= 256 && h.height <= 256 &&
++        [payload length] == sizeof(h) + (size_t)h.width * h.height * 4) {
++        p.width = h.width;
++        p.height = h.height;
++        p.hot_x = MIN(h.hot_x, h.width - 1);
++        p.hot_y = MIN(h.hot_y, h.height - 1);
++        p.pixels = (const uint32_t *)((const uint8_t *)[payload bytes] + sizeof(h));
++    }
++    if (p.ours && !p.pixels && !_lastPointer) {
++        return;                 /* no picture yet */
++    }
++    if (p.ours || _lastPointer) {
++        _pointerChanged(&p);
++    }
++    _lastPointer = p.ours ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
++}
++
++/* Reader thread: lets the app offer an update when the tools are old. */
++- (void)noteVersion:(NSData *)hello
++{
++    const char *path = getenv("QEMU_COCOA_TOOLS_VERSION");
++    uint32_t version = 3;       /* the last one that did not say */
++
++    if ([hello length] >= sizeof(version)) {
++        memcpy(&version, [hello bytes], sizeof(version));
++    }
++    if (version != _version && path && path[0] == '/') {
++        [[NSString stringWithFormat:@"%u\n", version] writeToFile:@(path)
++            atomically:YES encoding:NSUTF8StringEncoding error:nil];
++    }
++    _version = version;
++}
++
 +/* Mac to Windows.  Main thread; only while the Windows window has the focus. */
 +- (void)share
 +{
@@ -1103,7 +1576,7 @@
 +    NSData *payload = nil;
 +    uint32_t type = CLIP_TEXT;
 +
-+    if ((![_window isKeyWindow] && !getenv("QEMU_COCOA_CLIPBOARD_TEST")) ||
++    if (!_clipboard || (![_window isKeyWindow] && !getenv("QEMU_COCOA_CLIPBOARD_TEST")) ||
 +        ![self guestListening]) {
 +        return;
 +    }
@@ -1170,18 +1643,62 @@
 +    });
 +}
 +
++/* Reader thread: a line for the log about what went on in the guest. */
++- (void)note:(NSData *)text
++{
++    const uint8_t *p = [text bytes];
++    char line[201];
++    size_t i, n = MIN([text length], sizeof(line) - 1);
++    struct tm tm;
++    time_t now = time(NULL);
++
++    if (_notes++ >= CLIP_MAX_NOTES) {
++        return;
++    }
++    for (i = 0; i < n; i++) {
++        line[i] = p[i] >= 0x20 && p[i] < 0x7f ? p[i] : '?';
++    }
++    line[n] = 0;
++    localtime_r(&now, &tm);
++    fprintf(stderr, "%02d:%02d:%02d MoltenVM Tools: %s\n",
++            tm.tm_hour, tm.tm_min, tm.tm_sec, line);
++}
++
 +/* Windows to Mac */
 +- (void)receiveType:(uint32_t)type payload:(NSData *)payload
 +{
 +    if (type == CLIP_HELLO) {
 +        BOOL fresh = ![self guestListening];
 +        qatomic_set(&_lastHello, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
++        [self noteVersion:payload];
++        if (_pointer && _version >= 4 && _pointerWanted()) {
++            dispatch_async(dispatch_get_main_queue(), ^{
++                uint32_t have = _lastPointer != 0;
++                [self sendType:CLIP_POINTER_WANTED
++                       payload:[NSData dataWithBytes:&have length:sizeof(have)]];
++            });
++        }
 +        if (fresh) {
 +            dispatch_async(dispatch_get_main_queue(), ^{
 +                _changeCount = -1;
 +                [self share];
 +            });
 +        }
++        return;
++    }
++    if (type == CLIP_NOTE) {
++        [self note:payload];
++        return;
++    }
++    if (type == CLIP_POINTER) {
++        if (_pointer) {
++            dispatch_async(dispatch_get_main_queue(), ^{
++                [self showPointer:payload];
++            });
++        }
++        return;
++    }
++    if (!_clipboard) {
 +        return;
 +    }
 +    dispatch_async(dispatch_get_main_queue(), ^{
@@ -1289,13 +1806,15 @@
 +
 +@end
 +
-+void moltenvm_clipboard_start(NSWindow *window)
++void moltenvm_tools_start(NSWindow *window, bool (*wanted)(void),
++                          void (*changed)(const MoltenVMPointer *pointer))
 +{
-+    static MoltenVMClipboard *clipboard;
-+    const char *path = getenv("QEMU_COCOA_CLIPBOARD");
++    static MoltenVMToolsLink *tools;
++    const char *path = getenv("QEMU_COCOA_TOOLS");
 +
-+    if (!clipboard && path && path[0] == '/') {
-+        clipboard = [[MoltenVMClipboard alloc] initWithPath:@(path) window:window];
++    if (!tools && path && path[0] == '/') {
++        tools = [[MoltenVMToolsLink alloc] initWithPath:@(path) window:window
++                                                 wanted:wanted changed:changed];
 +    }
 +}
 --- a/ui/cocoa.m
@@ -1333,7 +1852,7 @@
  
  #ifndef MAC_OS_VERSION_14_0
  #define MAC_OS_VERSION_14_0 140000
-@@ -91,6 +96,17 @@
+@@ -91,8 +96,21 @@
  
  static DisplayChangeListener dcl;
  static DisplaySurface *surface;
@@ -1350,8 +1869,12 @@
 +static void cocoa_frames_unref(CocoaFrames *f);
  static QKbdState *kbd;
  static int cursor_hide = 1;
++static bool cocoa_device_pointer;       /* the display device has a pointer */
++static bool cocoa_absolute_pointer;     /* the guest takes absolute positions */
  static int left_command_key_enabled = 1;
-@@ -116,13 +132,10 @@
+ static bool swap_opt_cmd;
+ 
+@@ -116,13 +134,13 @@
   * drawFrame: every access must be atomic. */
  static bool gl_dirty;
  #ifdef USE_METAL
@@ -1364,12 +1887,15 @@
 -static void cocoa_gl_read_done(CocoaGLRead *read);
 +static id<MTLTexture> gl_scanout_src;
 +static void cocoa_gl_draw_retry(void);
-+static int cocoa_gl_frame_take(id<MTLTexture> *texture);
++static int cocoa_gl_frame_take(id<MTLTexture> *texture, double *flushed);
 +static void cocoa_gl_frame_release(int slot);
++static bool cocoa_gl_hold_take(void);
++static void cocoa_gl_frame_shown(double flushed, double shown, double interval);
++static void cocoa_gl_queue_reset(void);
  #endif
  static uint32_t gl_scanout_id;
  static bool gl_scanout_y0_top;
-@@ -301,10 +314,14 @@
+@@ -301,10 +319,14 @@
      BOOL isSelfResizing;
      CFMachPortRef eventsTap;
      CGColorSpaceRef colorspace;
@@ -1384,7 +1910,7 @@
  }
  
  #ifdef CONFIG_OPENGL
-@@ -321,21 +338,39 @@
+@@ -321,21 +343,39 @@
  - (bool) handleEventLocked:(NSEvent *)event;
  - (void) notifyMouseModeChange;
  - (BOOL) isMouseGrabbed;
@@ -1425,7 +1951,7 @@
  static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEventRef cgEvent, void *userInfo)
  {
      QemuCocoaView *view = userInfo;
-@@ -395,6 +430,10 @@
+@@ -395,6 +435,10 @@
  #ifdef CONFIG_OPENGL
          if (cgl) {
              _glLayer = [[QemuCGLLayer alloc] init];
@@ -1436,7 +1962,7 @@
          } else {
              _glLayer = [[CALayer alloc] init];
          }
-@@ -426,6 +465,13 @@
+@@ -426,6 +470,13 @@
          CFRelease(eventsTap);
      }
  
@@ -1450,7 +1976,7 @@
      CGColorSpaceRelease(colorspace);
      [_cursorLayer release];
      cursor_unref(cursor);
-@@ -444,20 +490,132 @@
+@@ -444,20 +495,132 @@
      return YES;
  }
  
@@ -1534,8 +2060,8 @@
  {
      [self resizeWindow];
 +    [self startDisplayLink];
-+}
-+
+ }
+ 
 +/*
 + * Ask the guest for a new picture in step with the display (up to 120 Hz on
 + * ProMotion) instead of from a millisecond timer that drifts against it.
@@ -1575,8 +2101,8 @@
 +    if (cocoa_refresh_bh) {
 +        qemu_bh_schedule(cocoa_refresh_bh);
 +    }
- }
- 
++}
++
  - (void) selectConsoleLocked:(unsigned int)index
  {
 +    if (qatomic_read(&cocoa_teardown)) {
@@ -1586,7 +2112,7 @@
      QemuConsole *con = qemu_console_lookup_by_index(index);
      if (!con) {
          return;
-@@ -473,20 +631,63 @@
+@@ -473,20 +636,63 @@
  
  - (void) hideCursor
  {
@@ -1652,7 +2178,7 @@
  - (void)updateCursorLayout
  {
      [CATransaction begin];
-@@ -508,16 +709,21 @@
+@@ -508,16 +714,21 @@
          [self.cursorLayer setPosition:position];
      }
  
@@ -1675,7 +2201,7 @@
  }
  
  - (void)setCursor:(QEMUCursor *)given_cursor
-@@ -529,17 +735,20 @@
+@@ -529,17 +740,20 @@
      cursor = given_cursor;
  
      if (!cursor) {
@@ -1702,7 +2228,7 @@
  
      image = CGImageCreate(
          cursor->width, //width
-@@ -559,15 +768,28 @@
+@@ -559,15 +773,28 @@
      [CATransaction begin];
      [CATransaction setDisableActions:YES];
      [self.cursorLayer setContents:(id)image];
@@ -1732,7 +2258,7 @@
      // get CoreGraphic context
      CGContextRef viewContextRef = [[NSGraphicsContext currentContext] CGContext];
      BQL_LOCK_GUARD();
-@@ -622,6 +844,12 @@
+@@ -622,6 +849,12 @@
      }
      CGImageRelease (imageRef);
      CGDataProviderRelease(dataProviderRef);
@@ -1745,7 +2271,7 @@
  }
  
  - (NSSize)fixAspectRatio:(NSSize)max
-@@ -670,8 +898,50 @@
+@@ -670,8 +903,50 @@
      return size;
  }
  
@@ -1796,7 +2322,7 @@
      /* setContentSize: delivers windowDidResize synchronously */
      isSelfResizing = YES;
  
-@@ -684,13 +954,9 @@
+@@ -684,13 +959,9 @@
  
          [[self window] setContentSize:NSMakeSize(width, height)];
          [[self window] center];
@@ -1811,7 +2337,7 @@
      isSelfResizing = NO;
  }
  
-@@ -698,16 +964,35 @@
+@@ -698,16 +969,35 @@
  {
      if (display_opengl) {
  #ifdef CONFIG_OPENGL
@@ -1850,7 +2376,7 @@
      }
  
      [self updateCursorLayout];
-@@ -716,11 +1001,12 @@
+@@ -716,11 +1006,12 @@
  #pragma clang diagnostic push
  #pragma clang diagnostic ignored "-Wdeprecated-declarations"
  
@@ -1864,7 +2390,7 @@
  
      if (!qemu_console_is_graphic(dcl.con)) {
          return;
-@@ -732,19 +1018,33 @@
+@@ -732,19 +1023,33 @@
          NSSize screenSize = [[[self window] screen] frame].size;
          CGSize screenPhysicalSize = CGDisplayScreenSize(display);
          bool isFullscreen = ([[self window] styleMask] & NSWindowStyleMaskFullScreen) != 0;
@@ -1904,7 +2430,7 @@
  
          info.width_mm = frameSize.width / screenSize.width * screenPhysicalSize.width;
          info.height_mm = frameSize.height / screenSize.height * screenPhysicalSize.height;
-@@ -757,16 +1057,28 @@
+@@ -757,16 +1062,28 @@
      info.xoff = 0;
      info.yoff = 0;
      if (hidpi) {
@@ -1938,15 +2464,15 @@
  #pragma clang diagnostic pop
  
  - (void) updateUIInfo
-@@ -784,8 +1096,41 @@
+@@ -784,10 +1101,43 @@
      }
  
      with_bql(^{
 -        [self updateUIInfoLocked];
 +        [self updateUIInfoLockedForce:NO];
      });
-+}
-+
+ }
+ 
 +- (void) resendUIInfo
 +{
 +    if (!allow_events || qatomic_read(&cocoa_teardown)) {
@@ -1978,10 +2504,12 @@
 +    if (w != screen.width || h != screen.height) {
 +        [self updateScreenWidth:w height:h];
 +    }
- }
- 
++}
++
  - (void) updateScreenWidth:(int)w height:(int)h
-@@ -1168,12 +1513,14 @@
+ {
+     COCOA_DEBUG("QemuCocoaView: updateScreenWidth:height:\n");
+@@ -1168,12 +1518,14 @@
  
      with_bql(^{
          if (isAbsoluteEnabled) {
@@ -2000,7 +2528,7 @@
          } else {
              qemu_input_queue_rel(dcl.con, INPUT_AXIS_X, [event deltaX]);
              qemu_input_queue_rel(dcl.con, INPUT_AXIS_Y, [event deltaY]);
-@@ -1255,10 +1602,9 @@
+@@ -1255,10 +1607,9 @@
  {
      COCOA_DEBUG("QemuCocoaView: grabMouse\n");
  
@@ -2014,7 +2542,7 @@
      [self hideCursor];
      CGAssociateMouseAndMouseCursorPosition(isAbsoluteEnabled);
      isMouseGrabbed = TRUE; // while isMouseGrabbed = TRUE, QemuCocoaApp sends all events to [cocoaView handleEvent:]
-@@ -1268,10 +1614,7 @@
+@@ -1268,10 +1619,7 @@
  {
      COCOA_DEBUG("QemuCocoaView: ungrabMouse\n");
  
@@ -2026,15 +2554,16 @@
      [self unhideCursor];
      CGAssociateMouseAndMouseCursorPosition(TRUE);
      isMouseGrabbed = FALSE;
-@@ -1288,6 +1631,7 @@
+@@ -1288,6 +1636,8 @@
      }
  
      isAbsoluteEnabled = tIsAbsoluteEnabled;
++    qatomic_set(&cocoa_absolute_pointer, tIsAbsoluteEnabled && cursor_hide);
 +    [[self window] invalidateCursorRectsForView:self];
  
      if (isMouseGrabbed) {
          if (isAbsoluteEnabled) {
-@@ -1357,6 +1701,9 @@
+@@ -1357,6 +1707,9 @@
      COCOA_DEBUG("QemuCocoaView: scanoutMetalTexture(%p) size:(%d, %d)\n",
                  metalTexture, size.width, size.height);
      if (metalTexture) {
@@ -2044,7 +2573,7 @@
          CGFloat scale = self.window.backingScaleFactor;
          /*
           * With zoom-to-fit the layer fills the view and Core Animation scales
-@@ -1383,43 +1730,120 @@
+@@ -1383,44 +1736,138 @@
              self.metalLayer.frame = frame;
              self.metalLayer.drawableSize = drawableSize;
          }
@@ -2065,14 +2594,6 @@
 -- (void)drawFrame:(CocoaGLRead *)read
 +- (void)setDrawableForTexture:(id<MTLTexture>)texture
  {
--    @autoreleasepool {
--        id<CAMetalDrawable> drawable = [self.metalLayer nextDrawable];
--        if (!drawable) {
--            /*
--             * The refresh that dispatched us already consumed gl_dirty, so
--             * re-arm it to retry on the next tick.  Otherwise the frame is
--             * dropped and the display keeps the stale image until the guest
--             * flushes again.
 +    CGSize size = CGSizeMake(texture.width, texture.height);
 +
 +    /* Copies must match; a newer frame can overtake scanoutMetalTexture. */
@@ -2081,6 +2602,7 @@
 +    }
 +    if (!CGSizeEqualToSize(self.metalLayer.drawableSize, size)) {
 +        self.metalLayer.drawableSize = size;
++        cocoa_gl_queue_reset();
 +    }
 +}
 +
@@ -2131,13 +2653,26 @@
 +/* Shows the newest copied frame, if it has not been shown already. */
 +- (void)drawNewestFrame
 +{
-+    @autoreleasepool {
+     @autoreleasepool {
+-        id<CAMetalDrawable> drawable = [self.metalLayer nextDrawable];
+-        if (!drawable) {
 +        id<MTLTexture> texture;
 +        id<CAMetalDrawable> drawable;
 +        id<MTLCommandBuffer> commandBuffer;
 +        id<MTLBlitCommandEncoder> blit;
-+        int slot = cocoa_gl_frame_take(&texture);
++        double hz = [[[self window] screen] maximumFramesPerSecond] ?: 60;
++        double flushed;
++        int slot;
 +
++        if (cocoa_gl_hold_take()) {
++            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
++                                         (int64_t)(2 * NSEC_PER_SEC / hz)),
++                           dispatch_get_main_queue(), ^{
++                [self drawNewestFrame];
++            });
++            return;
++        }
++        slot = cocoa_gl_frame_take(&texture, &flushed);
 +        if (slot < 0) {
 +            return;
 +        }
@@ -2145,7 +2680,11 @@
 +        drawable = [self.metalLayer nextDrawable];
 +        if (!drawable || drawable.texture.width != texture.width ||
 +            drawable.texture.height != texture.height) {
-+            /*
+             /*
+-             * The refresh that dispatched us already consumed gl_dirty, so
+-             * re-arm it to retry on the next tick.  Otherwise the frame is
+-             * dropped and the display keeps the stale image until the guest
+-             * flushes again.
 +             * Retry on the next refresh.  Otherwise the frame is dropped and
 +             * the display keeps the stale image until the guest flushes again.
               */
@@ -2182,9 +2721,15 @@
 +            cocoa_gl_frame_release(slot);
 +            cocoa_gl_draw_retry();
          }];
++        [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
++            if (shown.presentedTime > 0) {
++                cocoa_gl_frame_shown(flushed, shown.presentedTime, 1 / hz);
++            }
++        }];
          [commandBuffer presentDrawable:drawable];
          [commandBuffer commit];
-@@ -1501,8 +1925,13 @@
+     }
+@@ -1501,8 +1948,13 @@
          }
          [window setAcceptsMouseMovedEvents:YES];
          [window setCollectionBehavior:NSWindowCollectionBehaviorFullScreenPrimary];
@@ -2200,7 +2745,7 @@
          [window makeKeyAndOrderFront:self];
          [window center];
          [window setDelegate: self];
-@@ -1547,6 +1976,9 @@
+@@ -1547,6 +1999,9 @@
  {
      COCOA_DEBUG("QemuCocoaAppController: applicationWillTerminate\n");
  
@@ -2210,15 +2755,18 @@
      with_bql(^{
          shutdown_action = SHUTDOWN_ACTION_POWEROFF;
          qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_UI);
-@@ -1574,6 +2006,7 @@
+@@ -1574,6 +2029,10 @@
  
  - (void)windowDidChangeScreen:(NSNotification *)notification
  {
++#ifdef USE_METAL
++    cocoa_gl_queue_reset();
++#endif
 +    [cocoaView updateDisplayLinkRate];
      [cocoaView updateUIInfo];
  }
  
-@@ -1587,12 +2020,15 @@
+@@ -1587,12 +2046,15 @@
  
  - (void)windowDidEnterFullScreen:(NSNotification *)notification
  {
@@ -2234,7 +2782,7 @@
      [cocoaView ungrabMouse];
  }
  
-@@ -1703,6 +2139,9 @@
+@@ -1703,6 +2165,9 @@
      qatomic_set(&zoom_interpolation, !zoom_interpolation);
      [sender setState:zoom_interpolation ? NSControlStateValueOn :
                                            NSControlStateValueOff];
@@ -2244,7 +2792,24 @@
  }
  
  /* Displays the console on the screen */
-@@ -1840,12 +2279,23 @@
+@@ -1757,6 +2222,16 @@
+ /* Restarts QEMU */
+ - (void)restartQEMU:(id)sender
+ {
++    NSAlert *alert = [[NSAlert new] autorelease];
++
++    [alert setMessageText: [NSString stringWithFormat:@"Reset \u201c%s\u201d?", qemu_name ?: "this virtual machine"]];
++    [alert setInformativeText: @"This is like pressing the reset button of a PC: unsaved work is lost and "
++        "files can be damaged. To restart normally, use the Start menu in Windows."];
++    [alert addButtonWithTitle: @"Cancel"];
++    [alert addButtonWithTitle: @"Reset"];
++    if ([alert runModal] != NSAlertSecondButtonReturn) {
++        return;
++    }
+     with_bql(^{
+         qmp_system_reset(NULL);
+     });
+@@ -1840,12 +2315,23 @@
  {
      NSAlert *alert = [NSAlert new];
      [alert autorelease];
@@ -2272,15 +2837,23 @@
          return NO;
      }
  }
-@@ -2230,13 +2680,366 @@
+@@ -1958,8 +2444,8 @@
+     [menu addItem: menuItem];
+     [menuItem setEnabled: NO];
+     [menu addItem: [NSMenuItem separatorItem]];
+-    [menu addItem: [[[NSMenuItem alloc] initWithTitle: @"Reset" action: @selector(restartQEMU:) keyEquivalent: @""] autorelease]];
+-    [menu addItem: [[[NSMenuItem alloc] initWithTitle: @"Power Down" action: @selector(powerDownQEMU:) keyEquivalent: @""] autorelease]];
++    [menu addItem: [[[NSMenuItem alloc] initWithTitle: @"Reset\u2026" action: @selector(restartQEMU:) keyEquivalent: @""] autorelease]];
++    [menu addItem: [[[NSMenuItem alloc] initWithTitle: @"Shut Down" action: @selector(powerDownQEMU:) keyEquivalent: @""] autorelease]];
+     menuItem = [[[NSMenuItem alloc] initWithTitle: @"Machine" action:nil keyEquivalent:@""] autorelease];
+     [menuItem setSubmenu:menu];
+     [[NSApp mainMenu] addItem:menuItem];
+@@ -2230,13 +2716,366 @@
  
  
  #pragma mark qemu
--static void cocoa_update(DisplayChangeListener *dcl,
--                         int x, int y, int w, int h)
 +static bool cocoa_perf_log_enabled(void)
- {
--    NSRect rect = NSMakeRect(x, surface_height(surface) - y - h, w, h);
++{
 +    static int enabled = -1;
 +    if (enabled < 0) {
 +        const char *env = getenv("QEMU_COCOA_PERF_LOG");
@@ -2288,7 +2861,7 @@
 +    }
 +    return enabled != 0;
 +}
- 
++
 +static dispatch_queue_t cocoa_get_copy_queue(void)
 +{
 +    static dispatch_once_t once;
@@ -2599,14 +3172,15 @@
 +    }
 +}
 +
-+static void cocoa_update(DisplayChangeListener *dcl,
-+                         int x, int y, int w, int h)
-+{
+ static void cocoa_update(DisplayChangeListener *dcl,
+                          int x, int y, int w, int h)
+ {
+-    NSRect rect = NSMakeRect(x, surface_height(surface) - y - h, w, h);
 +    int surf_w, surf_h;
 +    int64_t x0, y0, x1, y1;
 +    int cx, cy, cw, ch;
 +    NSRect rect;
-+
+ 
      COCOA_DEBUG("qemu_cocoa: cocoa_update\n");
  
 +    if (qatomic_read(&cocoa_teardown) || !surface) {
@@ -2642,7 +3216,7 @@
      dispatch_async(dispatch_get_main_queue(), ^{
          [cocoaView setNeedsDisplayInRect:rect];
      });
-@@ -2247,23 +3050,118 @@
+@@ -2247,23 +3086,118 @@
  {
      COCOA_DEBUG("qemu_cocoa: cocoa_switch\n");
  
@@ -2765,7 +3339,54 @@
  
      if (cbchangecount != [[NSPasteboard generalPasteboard] changeCount]) {
          qemu_clipboard_info_unref(cbinfo);
-@@ -2404,45 +3302,159 @@
+@@ -2288,12 +3222,46 @@
+ 
+ static void cocoa_cursor_define(DisplayChangeListener *dcl, QEMUCursor *cursor)
+ {
++    if (cursor) {
++        qatomic_set(&cocoa_device_pointer, true);
++    }
+     dispatch_async(dispatch_get_main_queue(), ^{
+         BQL_LOCK_GUARD();
+         [cocoaView setCursor:qemu_console_get_cursor(dcl->con)];
+     });
+ }
+ 
++/*
++ * A display device without a pointer of its own leaves the guest to draw one
++ * into the picture, where it lags behind the hand.  MoltenVM Tools in the
++ * guest can hide that one and tell us its shape for the Mac's pointer.
++ */
++static bool cocoa_pointer_wanted(void)
++{
++    return !qatomic_read(&cocoa_device_pointer) &&
++           qatomic_read(&cocoa_absolute_pointer);
++}
++
++static void cocoa_pointer_changed(const MoltenVMPointer *pointer)
++{
++    if (qatomic_read(&cocoa_device_pointer)) {
++        return;
++    }
++    if (!pointer->ours) {
++        [cocoaView setCursor:NULL];
++    } else if (pointer->pixels) {
++        QEMUCursor *c = cursor_alloc(pointer->width, pointer->height);
++
++        c->hot_x = pointer->hot_x;
++        c->hot_y = pointer->hot_y;
++        memcpy(c->data, pointer->pixels,
++               (size_t)pointer->width * pointer->height * sizeof(uint32_t));
++        [cocoaView setCursor:c];
++        cursor_unref(c);
++    }
++    [cocoaView setMouseX:0 y:0 on:pointer->visible];
++}
++
+ static const DisplayChangeListenerOps dcl_ops = {
+     .dpy_name          = "cocoa",
+     .dpy_gfx_update = cocoa_update,
+@@ -2404,45 +3372,284 @@
  static id<MTLTexture> gl_scanout_src;
  static MTLOrigin gl_scanout_origin;
  static MTLSize gl_scanout_size;
@@ -2779,9 +3400,10 @@
 + * Copies and presents share one command queue, so a slot that is reused while
 + * its previous commands are still running is written after they finish.
 + */
-+#define COCOA_GL_FRAMES 3
++#define COCOA_GL_FRAMES 4
 +static struct {
 +    id<MTLTexture> texture;     /* changed by the IO thread while !busy */
++    double flushed;             /* when the guest finished it */
 +    bool busy;
 +} gl_frames[COCOA_GL_FRAMES];
 +static int gl_newest = -1;      /* copied but not shown yet */
@@ -2791,24 +3413,139 @@
  static void cocoa_gl_read_dispatch(void);
  
 -static void cocoa_gl_read_done_bh(void *opaque)
-+static int cocoa_gl_frame_take(id<MTLTexture> *texture)
++/*
++ * A guest that draws as fast as the display refreshes never lets a queue of
++ * finished frames drain: each refresh that the Mac skips puts every later
++ * frame, and everything the user does, one more refresh behind for as long as
++ * the guest keeps drawing.  So watch how long frames take from the guest to
++ * the glass.  When even the quickest of a few took a whole refresh longer than
++ * it has to, hold the next one back for a refresh, until a newer one takes its
++ * place.  If none comes, the guest has stopped drawing, the queue is gone, and
++ * the held frame is shown.
++ *
++ * All of it is protected by gl_frames_lock.
++ */
++#define COCOA_GL_QUEUE_WINDOW 4
++static struct {
++    double best;        /* the quickest seen, what this display can do */
++    double least;       /* the quickest of the current few */
++    double first;       /* when the guest drew the first of them */
++    int count;
++    bool hold;          /* hold the next frame */
++    bool held;          /* gl_newest is being held */
++    double since;       /* when that was decided, then when it began */
++    double after;       /* earlier frames say nothing about the queue now */
++    double interval;    /* a refresh of the display */
++    double tried;       /* the wait that made us hold one, or 0 */
++    double failed;      /* a wait that holding one did not shorten, or 0 */
++    double pause;       /* seconds before trying that again */
++    double next;        /* when that is over */
++} gl_queue;
++
++static void cocoa_gl_frame_shown(double flushed, double shown, double interval)
  {
 -    CocoaGLRead *read = opaque;
-+    int slot;
++    double now = CACurrentMediaTime();
++    double waited = shown - flushed;
  
 -    gl_read_inflight = false;
 -    [read->texture release];
 -    g_free(read);
 +    os_unfair_lock_lock(&gl_frames_lock);
++    gl_queue.interval = interval;
++    if (gl_queue.hold || gl_queue.held || flushed < gl_queue.after) {
++        os_unfair_lock_unlock(&gl_frames_lock);
++        return;
++    }
++    if (gl_queue.best <= 0) {
++        /* The guest may be queueing already, so guess */
++        gl_queue.best = interval * 2;
++    }
++    if (!gl_queue.count) {
++        gl_queue.first = flushed;
++        gl_queue.least = waited;
++    }
++    gl_queue.count++;
++    gl_queue.least = MIN(gl_queue.least, waited);
++    if (gl_queue.count >= COCOA_GL_QUEUE_WINDOW) {
++        double least = gl_queue.least;
++        /* A guest slower than the display, such as a video, drains the queue */
++        bool steady = flushed - gl_queue.first <
++                      interval * 1.2 * (COCOA_GL_QUEUE_WINDOW - 1);
+ 
++        if (gl_queue.tried > 0) {
++            bool again = fabs(gl_queue.tried - gl_queue.failed) < interval / 2;
++
++            if (least > gl_queue.tried - interval / 2) {
++                /*
++                 * Either another refresh was skipped just now, or this display
++                 * is slower than we thought: try again, but less and less.
++                 */
++                gl_queue.pause = again ? MIN(gl_queue.pause * 2, 8) : 0.1;
++                gl_queue.failed = gl_queue.tried;
++                gl_queue.next = now + gl_queue.pause;
++            } else if (again) {
++                gl_queue.failed = 0;
++            }
++            gl_queue.tried = 0;
++        }
++        gl_queue.best = MIN(gl_queue.best, least);
++        if (steady && least > gl_queue.best + interval * 1.15 &&
++            (now >= gl_queue.next || least > gl_queue.failed + interval / 2)) {
++            gl_queue.hold = true;
++            gl_queue.since = now;
++            gl_queue.tried = least;
++        }
++        gl_queue.count = 0;
++    }
++    os_unfair_lock_unlock(&gl_frames_lock);
++}
++
++/* True if the waiting frame should be held back now. */
++static bool cocoa_gl_hold_take(void)
++{
++    double now = CACurrentMediaTime();
++    bool hold;
++
++    os_unfair_lock_lock(&gl_frames_lock);
++    hold = gl_queue.hold && gl_newest >= 0;
++    if (hold) {
++        gl_queue.hold = false;
++        if (now - gl_queue.since > gl_queue.interval * 3) {
++            /* The guest paused meanwhile, which emptied the queue */
++            gl_queue.tried = 0;
++            hold = false;
++        } else {
++            gl_queue.held = true;
++            gl_queue.since = now;
++        }
++    }
++    os_unfair_lock_unlock(&gl_frames_lock);
++    return hold;
++}
++
++static void cocoa_gl_queue_reset(void)
++{
++    os_unfair_lock_lock(&gl_frames_lock);
++    memset(&gl_queue, 0, sizeof(gl_queue));
++    os_unfair_lock_unlock(&gl_frames_lock);
++}
++
++static int cocoa_gl_frame_take(id<MTLTexture> *texture, double *flushed)
++{
++    int slot;
++
++    os_unfair_lock_lock(&gl_frames_lock);
 +    slot = gl_newest;
 +    gl_newest = -1;
 +    if (slot >= 0) {
 +        *texture = gl_frames[slot].texture;
++        *flushed = gl_frames[slot].flushed;
 +    }
 +    os_unfair_lock_unlock(&gl_frames_lock);
 +    return slot;
 +}
- 
++
 +static void cocoa_gl_frame_release(int slot)
 +{
 +    os_unfair_lock_lock(&gl_frames_lock);
@@ -2863,6 +3600,7 @@
 +        id<MTLCommandBuffer> commandBuffer;
 +        id<MTLBlitCommandEncoder> blit;
 +        id<MTLTexture> copy;
++        double flushed = CACurrentMediaTime();
 +        int slot = -1;
 +        int unseen;
  
@@ -2912,8 +3650,16 @@
 +        os_unfair_lock_lock(&gl_frames_lock);
 +        unseen = gl_newest;
 +        gl_newest = slot;
++        gl_frames[slot].flushed = flushed;
 +        if (unseen >= 0) {
 +            gl_frames[unseen].busy = false;
++        }
++        /* A guest faster than the display must sit out the whole refresh */
++        if (gl_queue.held &&
++            flushed - gl_queue.since > gl_queue.interval * 0.8) {
++            gl_queue.held = false;
++            gl_queue.after = flushed;
++            unseen = -1;
 +        }
 +        os_unfair_lock_unlock(&gl_frames_lock);
 +        if (unseen < 0) {
@@ -2942,7 +3688,7 @@
      [gl_scanout_src release];
      gl_scanout_src = [texture retain];
      gl_scanout_origin = origin;
-@@ -2473,10 +3485,12 @@
+@@ -2473,10 +3680,12 @@
  
  static void cocoa_gl_render(void)
  {
@@ -2957,7 +3703,7 @@
  
      if (gl_scanout_id) {
          glBindFramebuffer(GL_FRAMEBUFFER_EXT, 0);
-@@ -2499,11 +3513,7 @@
+@@ -2499,11 +3708,7 @@
  #ifdef USE_METAL
          if (cocoaView.scanout == QemuCocoaViewScanoutMetal) {
              if (gl_scanout_src) {
@@ -2970,7 +3716,7 @@
              }
          } else
  #endif
-@@ -2562,9 +3572,13 @@
+@@ -2562,9 +3767,13 @@
  #endif
      {
          dispatch_async(dispatch_get_main_queue(), ^{
@@ -2986,7 +3732,7 @@
              cocoaView.scanout = QemuCocoaViewScanoutGL;
          });
      }
-@@ -2575,7 +3589,7 @@
+@@ -2575,7 +3784,7 @@
                                     uint32_t w, uint32_t h)
  {
  #ifdef USE_METAL
@@ -2995,7 +3741,7 @@
          qatomic_set(&gl_dirty, false);
          cocoa_gl_read_dispatch();
          return;
-@@ -2720,7 +3734,19 @@
+@@ -2720,7 +3929,19 @@
      }
  
      if (opts->u.cocoa.has_zoom_to_fit && opts->u.cocoa.zoom_to_fit) {
@@ -3016,7 +3762,7 @@
      }
  
      zoom_interpolation = opts->u.cocoa.has_zoom_interpolation &&
-@@ -2741,8 +3767,12 @@
+@@ -2741,8 +3962,12 @@
      add_console_menu_entries();
      addRemovableDevicesMenuItems();
  
@@ -3029,11 +3775,12 @@
      qemu_add_mouse_mode_change_notifier(&mouse_mode_change_notifier);
      [cocoaView notifyMouseModeChange];
      [cocoaView updateUIInfo];
-@@ -2750,6 +3780,7 @@
+@@ -2750,6 +3975,8 @@
      qemu_event_init(&cbevent, false);
      cbowner = [[QemuCocoaPasteboardTypeOwner alloc] init];
      qemu_clipboard_peer_register(&cbpeer);
-+    moltenvm_clipboard_start([cocoaView window]);
++    moltenvm_tools_start([cocoaView window], cocoa_pointer_wanted,
++                         cocoa_pointer_changed);
  
      [pool release];
  
@@ -3071,3 +3818,83 @@
  
  vnc_ss = ss.source_set()
  vnc_ss.add(files(
+--- a/util/qemu-timer.c
++++ b/util/qemu-timer.c
+@@ -38,6 +38,10 @@
+ #include <poll.h>
+ #endif
+ 
++#ifdef CONFIG_DARWIN
++#include <sys/event.h>
++#endif
++
+ #ifdef CONFIG_PRCTL_PR_SET_TIMERSLACK
+ #include <sys/prctl.h>
+ #endif
+@@ -319,6 +323,53 @@
+ }
+ 
+ 
++#ifdef CONFIG_DARWIN
++/*
++ * macOS ends an ordinary poll() up to a quarter of its timeout late to save
++ * power, and poll() only counts milliseconds.  A kqueue timer marked
++ * NOTE_CRITICAL has neither problem, so wait for one of those as well.
++ */
++static int darwin_poll_ns(GPollFD *fds, guint nfds, int64_t timeout)
++{
++    static __thread int kq = -1;
++    GPollFD stack_fds[64];
++    GPollFD *all = stack_fds;
++    struct kevent64_s ev;
++    int ret;
++
++    if (kq < 0) {
++        kq = kqueue();
++        if (kq < 0) {
++            return g_poll(fds, nfds, qemu_timeout_ns_to_ms(timeout));
++        }
++        fcntl(kq, F_SETFD, FD_CLOEXEC);
++    }
++    EV_SET64(&ev, 1, EVFILT_TIMER, EV_ADD | EV_ONESHOT,
++             NOTE_NSECONDS | NOTE_CRITICAL, timeout, 0, 0, 0);
++    if (kevent64(kq, &ev, 1, NULL, 0, 0, NULL) < 0) {
++        return g_poll(fds, nfds, qemu_timeout_ns_to_ms(timeout));
++    }
++
++    if (nfds >= ARRAY_SIZE(stack_fds)) {
++        all = g_new(GPollFD, nfds + 1);
++    }
++    memcpy(all, fds, nfds * sizeof(*fds));
++    all[nfds] = (GPollFD) { .fd = kq, .events = G_IO_IN };
++    ret = g_poll(all, nfds + 1, -1);
++    memcpy(fds, all, nfds * sizeof(*fds));
++    if (ret > 0 && all[nfds].revents) {
++        struct timespec now = { 0 };
++
++        kevent64(kq, NULL, 0, &ev, 1, 0, &now);
++        ret--;
++    }
++    if (all != stack_fds) {
++        g_free(all);
++    }
++    return ret;
++}
++#endif
++
+ /* qemu implementation of g_poll which uses a nanosecond timeout but is
+  * otherwise identical to g_poll
+  */
+@@ -341,6 +392,12 @@
+         return ppoll((struct pollfd *)fds, nfds, &ts, NULL);
+     }
+ #else
++#ifdef CONFIG_DARWIN
++    /* Past a few seconds a millisecond more or less does not matter. */
++    if (timeout > 0 && timeout < 4 * NANOSECONDS_PER_SECOND) {
++        return darwin_poll_ns(fds, nfds, timeout);
++    }
++#endif
+     return g_poll(fds, nfds, qemu_timeout_ns_to_ms(timeout));
+ #endif
+ }

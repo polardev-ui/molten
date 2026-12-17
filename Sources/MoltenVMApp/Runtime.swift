@@ -20,6 +20,8 @@ enum Runtime {
     }
     static var share: String { helper.appendingPathComponent("Resources/qemu").path }
     static var toolsDisc: String { resource("moltenvm-tools.iso") }
+    /// The same number as Program.Version in guest/agent/MoltenVMTools.cs.
+    static let toolsVersion = 5
     static var perfParser: String { resource("parse_perf.py") }
 
     static func firmware(secureBoot: Bool) -> String {

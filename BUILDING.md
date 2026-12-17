@@ -18,12 +18,14 @@ Clone these into `gfx/src` at the commits shown:
 | `dxmt` | https://github.com/utmapp/dxmt | 1fe2e752c98207518a99c9322482f63ebb9f0232 |
 | `virglrenderer` | https://github.com/utmapp/virglrenderer | dd0652b13e589c4c124ea79123a3adcd85173f4f |
 
-Apply `gfx/dxmt-shared-texture.patch` to dxmt, set `MACOSX_DEPLOYMENT_TARGET=14.0`, then build in this order:
+Apply `gfx/dxmt-shared-texture.patch` to dxmt and `gfx/virglrenderer-spare-workers.patch` to virglrenderer, set `MACOSX_DEPLOYMENT_TARGET=14.0`, then build in this order:
 
 1. ANGLE: `gfx/build-angle.sh`
 2. libepoxy: meson with `-Degl=yes -Dglx=no -Dx11=false -Dtests=false` and ANGLE's `include` folder in `c_args`
 3. dxmt: meson with `-Dnative_llvm_path=<LLVM 15>`, linked with Homebrew's static `libzstd.a`
 4. virglrenderer: meson with `-Dvenus=false -Dneptune=true -Drender-server-worker=process -Dcheck-gl-errors=false -Dvtest=false`
+
+If you change how virglrenderer starts its helper programs, run `gfx/tests/stress.c` against the result. It opens hundreds of short-lived graphics contexts and counts the ones that fail.
 
 ## 2. QEMU
 

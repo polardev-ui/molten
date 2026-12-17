@@ -55,8 +55,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>CFBundleName</key><string>MoltenVM</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.3</string>
-    <key>CFBundleVersion</key><string>4</string>
+    <key>CFBundleShortVersionString</key><string>0.4.2</string>
+    <key>CFBundleVersion</key><string>7</string>
     <key>LSMinimumSystemVersion</key><string>15.0</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSPrincipalClass</key><string>NSApplication</string>
@@ -105,4 +105,10 @@ for f in "$LIB"/*.dylib "$BIN"/{qemu-img,swtpm}; do codesign --force --sign - "$
 codesign --force --sign - --entitlements ../entitlements.plist "$APP"
 codesign --verify --strict --verbose=2 "$APP"
 if otool -L "$BIN"/* "$LIB"/*.dylib | grep -E '^\s+(/opt/homebrew|/usr/local|/Users/)'; then echo "still references external libs" >&2; exit 1; fi
+# Each program has to start at all: a bad library path or signature only shows here.
+"$BIN/qemu-system-aarch64" --version >/dev/null && "$BIN/qemu-img" --version >/dev/null || { echo "QEMU doesn't start" >&2; exit 1; }
+if [[ -f "$BIN/virgl_render_server" ]]; then
+    "$BIN/virgl_render_server" >/dev/null 2>&1 && code=0 || code=$?
+    (( code < 128 || code == 255 )) || { echo "virgl_render_server doesn't start ($code)" >&2; exit 1; }
+fi
 du -sh "$APP"

@@ -11,6 +11,7 @@ Run Windows 11 on your Apple silicon Mac. Free and open source.
 - Windows 11 on Arm, with internet, sound, TPM 2.0 and Secure Boot already set up
 - 3D graphics through Metal, for apps and games that use DirectX 11
 - A window you can resize freely, or full screen
+- Your Mac's own mouse pointer inside Windows, so it moves without delay
 - Copy and paste for text and pictures between Mac and Windows
 - No terminal and no drivers to hunt for
 
@@ -23,12 +24,22 @@ Run Windows 11 on your Apple silicon Mac. Free and open source.
 
 ## Install
 
-1. Download `MoltenVM-0.3.dmg` from [Releases](../../releases/latest), open it and drag MoltenVM into Applications.
+1. Download `MoltenVM-0.4.2.dmg` from [Releases](../../releases/latest), open it and drag MoltenVM into Applications.
 2. Open MoltenVM. The app isn't notarized by Apple yet, so macOS will stop it the first time. Go to **System Settings > Privacy & Security**, scroll down and choose **Open Anyway**.
 3. Choose **New Windows PC** and pick the Windows ISO you downloaded.
 4. Click through Windows Setup. MoltenVM's drivers and tools are set to install themselves.
 
 If copy and paste or 3D graphics don't work once you reach the desktop, open the **MOLTENVM** drive in File Explorer, double-click **Install MoltenVM Tools** and restart Windows.
+
+## Update from an earlier version
+
+1. Shut Windows down and quit MoltenVM.
+2. Drag the new MoltenVM into Applications and choose **Replace**. Your Windows stays as it is.
+3. Start Windows, open the **MOLTENVM** drive in File Explorer, double-click **Install MoltenVM Tools** and restart Windows.
+
+## If Windows feels slow
+
+Windows can stop for a moment when your Mac runs low on memory. MoltenVM tells you when that happens. Quit Mac apps you aren't using, or shut Windows down and choose **Balanced**.
 
 ## Known limits
 

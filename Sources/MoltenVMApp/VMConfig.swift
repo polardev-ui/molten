@@ -29,6 +29,8 @@ struct VMConfig: Codable, Identifiable, Hashable {
     var startFullScreen: Bool = false
     /// Copy on one side, paste on the other (needs MoltenVM Tools in Windows).
     var clipboard: Bool = true
+    /// Show the Mac's own pointer, in the shape Windows wants (needs MoltenVM Tools in Windows).
+    var macPointer: Bool = true
     /// Windows is installed, so the install disc no longer needs to be connected.
     var setupDone: Bool = false
     /// The user finished (or dismissed) the "install tools" step inside Windows.
@@ -54,6 +56,8 @@ struct VMConfig: Codable, Identifiable, Hashable {
     var qmpSocket: String { socketStem + ".qmp" }
     var tpmSocket: String { socketStem + ".tpm" }
     var toolsSocket: String { socketStem + ".tools" }
+    /// The version of MoltenVM Tools running in Windows, written by the Windows window.
+    var toolsVersionFile: String { socketStem + ".tools-version" }
 
     /// Space the disk really uses on the Mac.
     var diskUsed: Int64 {
@@ -80,7 +84,7 @@ struct VMConfig: Codable, Identifiable, Hashable {
 
     enum CodingKeys: String, CodingKey {
         case name, diskPath, varsPath, isoPath, virtioIsoPath, cpuCores, memoryGB, useVirtioInput, enablePerfLog,
-             internet, sound, tpm, secureBoot, sharpText, gpu3D, startFullScreen, clipboard, setupDone, toolsDone, qemuPath, firmwarePath
+             internet, sound, tpm, secureBoot, sharpText, gpu3D, startFullScreen, clipboard, macPointer, setupDone, toolsDone, qemuPath, firmwarePath
     }
 
     init(name: String, diskPath: String, varsPath: String) {
@@ -110,6 +114,7 @@ struct VMConfig: Codable, Identifiable, Hashable {
         gpu3D = try get(.gpu3D, Runtime.has3DGPU)
         startFullScreen = try get(.startFullScreen, false)
         clipboard = try get(.clipboard, true)
+        macPointer = try get(.macPointer, true)
         setupDone = try get(.setupDone, false)
         toolsDone = try get(.toolsDone, false)
         qemuPath = try get(.qemuPath, "")
